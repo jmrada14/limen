@@ -18,6 +18,14 @@ public struct KillPortCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "kp",
         abstract: "Interactively select and terminate processes listening on one or more ports.",
+        discussion: """
+        EXAMPLES:
+          limen kp                          # Interactive multi-select TUI
+          limen kp 3000 8080 -e -y --json   # Non-interactive direct close
+
+        AGENT NOTES:
+          Always pass explicit port numbers and `-y` (plus `--json`) in non-TTY sessions.
+        """,
         aliases: ["kill-port"]
     )
 
@@ -89,7 +97,7 @@ public struct KillPortCommand: AsyncParsableCommand {
                     .joined(separator: ", ")
                 let warning = hasSystem ? " [INCLUDES SYSTEM PORT]" : ""
                 let sigLabel = force ? "SIGKILL" : (escalate ? "SIGTERM→KILL" : "SIGTERM")
-                guard SharedHelpers.promptConfirmation("Terminate\(warning) with \(sigLabel): \(targetSummary)?") else {
+                guard try SharedHelpers.confirmOrFailNonInteractive("Terminate\(warning) with \(sigLabel): \(targetSummary)?") else {
                     print("Cancelled.")
                     return
                 }

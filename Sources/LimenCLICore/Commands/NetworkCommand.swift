@@ -18,6 +18,13 @@ public struct NetworkCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "net",
         abstract: "Inspect network connections, interfaces, traffic statistics, diagnostics, and Wi-Fi.",
+        discussion: """
+        EXAMPLES:
+          limen net connections --state ESTABLISHED --resolve --json
+          limen net interfaces --up-only --rates --json
+          limen net analyze --json
+          limen net ping 1.1.1.1 --port 443 --count 4 --json
+        """,
         subcommands: [
             NetworkConnectionsCommand.self,
             NetworkInterfacesCommand.self,

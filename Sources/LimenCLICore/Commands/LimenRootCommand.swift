@@ -17,20 +17,74 @@ import Glibc
 public struct LimenRootCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "limen",
-        abstract: "Fast system, network, Wi-Fi, and port monitoring CLI with interactive pickers and diagnostics.",
-        version: "1.2.0",
-        subcommands: [
-            KillPortCommand.self,
-            KillProcessCommand.self,
-            PortsCommand.self,
-            ProcessesCommand.self,
-            NetworkMonitorCommand.self,
-            NetworkCommand.self,
-            PacketCommand.self,
-            WiFiCommand.self,
-            StatusCommand.self,
-            AnomaliesCommand.self,
-            CompletionsCommand.self,
+        abstract: "Fast defensive security, network, Wi-Fi, port, process, and packet-analysis CLI built for humans and AI agents.",
+        discussion: """
+        QUICK EXAMPLES:
+          limen status --json --top 10              Compact posture snapshot for agents
+          limen ports list --lan-only --json        Find LAN-exposed listening services
+          limen security audit --json               Hardening, persistence, privacy & drift
+          limen security scan --pid 1234 --json     NEON IOC scan + entitlements + SHA-256
+          limen defense nids --pcap out.pcap        JA3, DGA, beaconing, SYN scan & ARP
+          limen defense block-ip 198.51.100.42 --dry-run
+          limen net analyze --json                  Gateway, DNS, internet & Wi-Fi doctor
+          limen pkt capture -i en0 -c 200 -w out.pcap
+
+        AGENT & SCRIPTING ERGONOMICS:
+          --json                 Deterministic sorted ISO-8601 JSON across all commands
+          LIMEN_JSON_COMPACT=1   Single-line compact JSON (saves context-window tokens)
+          -y, --yes              Skip interactive confirmation prompts (required non-TTY)
+          --once                 Single-shot non-TTY mode for `limen nm`
+          -c / --duration        Always bound `limen pkt capture` and `limen security fim`
+          limen capabilities --json  Full machine-readable manifest & filter fields
+
+        PRIVILEGES & EXIT CODES:
+          Unprivileged: status, anomalies, security, defense nids/ioc/dry-run, net, wifi,
+                        ports/ps inspection, and offline `limen pkt read/expert/follow`.
+          Requires sudo: live `pkt capture` (without /dev/bpf access), PF rule apply,
+                         and killing/freezing foreign-owned PIDs.
+          Exit codes: 0 success • 1 error/blocked/sudo-needed • 2 drift/validation • 64 usage
+        """,
+        version: "1.4.0",
+        groupedSubcommands: [
+            CommandGroup(
+                name: "Overview & Agent Discovery",
+                subcommands: [
+                    StatusCommand.self,
+                    AnomaliesCommand.self,
+                    CapabilitiesCommand.self,
+                ]
+            ),
+            CommandGroup(
+                name: "Host & Active Defense",
+                subcommands: [
+                    SecurityCommand.self,
+                    DefenseCommand.self,
+                ]
+            ),
+            CommandGroup(
+                name: "Network, Wi-Fi & Packet Analysis",
+                subcommands: [
+                    NetworkCommand.self,
+                    WiFiCommand.self,
+                    PacketCommand.self,
+                    NetworkMonitorCommand.self,
+                ]
+            ),
+            CommandGroup(
+                name: "Ports & Process Control",
+                subcommands: [
+                    PortsCommand.self,
+                    ProcessesCommand.self,
+                    KillPortCommand.self,
+                    KillProcessCommand.self,
+                ]
+            ),
+            CommandGroup(
+                name: "Shell Integration",
+                subcommands: [
+                    CompletionsCommand.self,
+                ]
+            ),
         ],
         defaultSubcommand: StatusCommand.self
     )
@@ -65,6 +119,18 @@ enum SharedHelpers {
             return false
         }
         return line == "y" || line == "yes"
+    }
+
+    static func confirmOrFailNonInteractive(_ message: String) throws -> Bool {
+        guard TerminalController.isInteractiveTTY else {
+            fputs(
+                "Error: Non-interactive session cannot prompt for confirmation: \(message)\n" +
+                "Pass --yes (-y) (or --json where supported) to confirm non-interactively.\n",
+                stderr
+            )
+            throw ExitCode.failure
+        }
+        return promptConfirmation(message)
     }
 
     static func formatCloseResult(_ result: PortCloseResult, style: ANSIStyle) -> String {

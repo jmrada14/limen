@@ -18,6 +18,14 @@ public struct KillProcessCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "pk",
         abstract: "Interactively select and terminate running processes.",
+        discussion: """
+        EXAMPLES:
+          limen pk                          # Interactive multi-select TUI
+          limen pk 1234 5678 -e -y --json   # Non-interactive direct kill
+
+        AGENT NOTES:
+          Always pass explicit PIDs and `-y` (plus `--json`) in non-TTY sessions.
+        """,
         aliases: ["kill-process"]
     )
 

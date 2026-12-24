@@ -47,7 +47,17 @@ enum AnomalySeverityArg: String, ExpressibleByArgument, CaseIterable {
 public struct AnomaliesCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "anomalies",
-        abstract: "Detect process, network, and port anomalies."
+        abstract: "Detect process, network, and port anomalies.",
+        discussion: """
+        EXAMPLES:
+          limen anomalies --json
+          limen anomalies --samples 5 --interval 0.5 --json
+          limen anomalies --category port --min-severity high --json
+
+        NOTES:
+          `--samples 1` runs stateless checks immediately.
+          `--samples 5+` builds a rolling baseline to detect CPU/memory/traffic spikes.
+        """
     )
 
     @Option(name: .long, help: "Number of samples to collect (1 for immediate stateless checks, 5+ for baseline spike checks).")

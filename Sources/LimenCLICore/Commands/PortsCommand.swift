@@ -13,6 +13,13 @@ public struct PortsCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "ports",
         abstract: "List, inspect, and close network ports.",
+        discussion: """
+        EXAMPLES:
+          limen ports list --lan-only --json
+          limen ports list --proto tcp --closable
+          limen ports info 5000 --json
+          limen ports close 3000 8080 -e -y --json
+        """,
         subcommands: [
             PortsListCommand.self,
             PortsInfoCommand.self,
@@ -54,6 +61,9 @@ public struct PortsListCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Only show closable (non-critical, non-system) ports.")
     var closable: Bool = false
 
+    @Flag(name: .long, help: "Only show LAN-exposed listening ports (bound to *, 0.0.0.0, ::, or non-loopback IP).")
+    var lanOnly: Bool = false
+
     @Option(name: .long, help: "Sort order (port, process, pid, memory, cpu, conns).")
     var sort: PortSortKey = .port
 
@@ -72,6 +82,9 @@ public struct PortsListCommand: AsyncParsableCommand {
         }
         if closable {
             items = items.filter { $0.safetyLevel != .critical && $0.safetyLevel != .system }
+        }
+        if lanOnly {
+            items = items.filter { $0.state == .listening && AnomalyDetectionService.isLANExposedAddress($0.address) }
         }
 
         switch sort {
@@ -159,7 +172,19 @@ public struct PortsInfoCommand: AsyncParsableCommand {
         let matches = SharedHelpers.filterDetailedPorts(allItems.filter { $0.number == port }, proto: proto, query: nil)
 
         if json {
-            try JSONOutput.printJSON(matches)
+            struct EnrichedPortInfo: Encodable {
+                let port: DetailedPort
+                let isLANExposed: Bool
+                let binaryTrust: BinaryTrustInfo?
+            }
+            let enriched = matches.map { item in
+                EnrichedPortInfo(
+                    port: item,
+                    isLANExposed: AnomalyDetectionService.isLANExposedAddress(item.address),
+                    binaryTrust: item.pid.map { CodeSignatureInspector.inspect(pid: $0, startTime: item.process?.startTime) }
+                )
+            }
+            try JSONOutput.printJSON(enriched)
             return
         }
 
@@ -170,13 +195,19 @@ public struct PortsInfoCommand: AsyncParsableCommand {
 
         for (index, item) in matches.enumerated() {
             if index > 0 { print("") }
+            let lanExposed = AnomalyDetectionService.isLANExposedAddress(item.address)
+            let trust = item.pid.map { CodeSignatureInspector.inspect(pid: $0, startTime: item.process?.startTime) }
             print(style.bold("Port \(item.number) [\(item.proto.rawValue) \(item.state.rawValue)]"))
             print("  Address : \(item.address)")
+            print("  Scope   : \(lanExposed ? style.yellow("LAN-EXPOSED") : style.green("LOOPBACK"))")
             print("  Service : \(item.serviceName ?? "-")")
             print("  Safety  : \(style.safetyLabel(item.safetyLevel))  (\(item.safetyLevel.description))")
             print("  Conns   : \(item.connectionCount)")
             print("  PID     : \(item.pid.map(String.init) ?? "N/A (restricted)")")
             print("  Process : \(item.processName ?? "Unknown")")
+            if let trust {
+                print("  Trust   : \(trust.summary)" + (trust.isHardenedRuntime ? " [Hardened RT]" : ""))
+            }
             print("  User    : \(item.user ?? "-")")
             if let proc = item.process {
                 print("  PPID    : \(proc.parentId)")
@@ -247,7 +278,7 @@ public struct PortsCloseCommand: AsyncParsableCommand {
             }
             if !yes && !json {
                 let list = closable.map { "\($0.number)/\($0.proto.rawValue)" }.joined(separator: ", ")
-                guard SharedHelpers.promptConfirmation("Close \(closable.count) non-critical port(s) [\(list)]?") else {
+                guard try SharedHelpers.confirmOrFailNonInteractive("Close \(closable.count) non-critical port(s) [\(list)]?") else {
                     print("Cancelled.")
                     return
                 }
@@ -276,7 +307,7 @@ public struct PortsCloseCommand: AsyncParsableCommand {
             if !yes && !json {
                 let names = targets.map { "\($0.number)/\($0.proto.rawValue) (\($0.processName ?? "unknown"))" }.joined(separator: ", ")
                 let warn = hasSystem ? " [INCLUDES SYSTEM PORT]" : ""
-                guard SharedHelpers.promptConfirmation("Close\(warn) \(names)?") else {
+                guard try SharedHelpers.confirmOrFailNonInteractive("Close\(warn) \(names)?") else {
                     print("Cancelled.")
                     return
                 }

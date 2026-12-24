@@ -18,6 +18,13 @@ public struct ProcessesCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "ps",
         abstract: "Monitor, search, inspect, and terminate running processes.",
+        discussion: """
+        EXAMPLES:
+          limen ps list --sample --limit 15 --json
+          limen ps list --tree
+          limen ps info 1234 --json
+          limen ps kill 1234 -e -y --json
+        """,
         subcommands: [
             ProcessesListCommand.self,
             ProcessesInfoCommand.self,
@@ -206,22 +213,46 @@ public struct ProcessesInfoCommand: AsyncParsableCommand {
             throw ExitCode.failure
         }
         let openPorts = try await core.ports.getPorts(forPid: pid)
+        let allProcs = (try? await core.processes.listProcesses()) ?? [proc]
+        let ancestry = HostSecurityAuditor.processAncestry(for: pid, in: allProcs)
+        let trust = CodeSignatureInspector.inspect(pid: pid, startTime: proc.startTime)
+        let sha256 = proc.path.flatMap { HostSecurityAuditor.sha256Hex(forFileAtPath: $0) }
 
         if json {
             struct Payload: Encodable {
                 let process: LimenProcess
                 let safetyLevel: ProcessSafetyLevel
                 let ports: [LimenPort]
+                let ancestry: [ProcessAncestryNode]
+                let binaryTrust: BinaryTrustInfo
+                let sha256: String?
             }
-            try JSONOutput.printJSON(Payload(process: proc, safetyLevel: proc.safetyLevel, ports: openPorts))
+            try JSONOutput.printJSON(Payload(
+                process: proc,
+                safetyLevel: proc.safetyLevel,
+                ports: openPorts,
+                ancestry: ancestry,
+                binaryTrust: trust,
+                sha256: sha256
+            ))
             return
         }
 
         print(style.bold("\(proc.name) (PID \(proc.id))"))
         print("  PPID    : \(proc.parentId)")
+        if !ancestry.isEmpty {
+            print("  Ancestry: " + ancestry.map { "\($0.name)(\($0.pid))" }.joined(separator: " → "))
+        }
         print("  User    : \(proc.user) (uid \(proc.userId), gid \(proc.groupId))")
         print("  Status  : \(proc.status.rawValue)")
         print("  Safety  : \(style.processSafetyLabel(proc.safetyLevel))  (\(proc.safetyLevel.description))")
+        print("  Trust   : \(trust.summary)" + (trust.isHardenedRuntime ? " [Hardened RT]" : ""))
+        if !trust.riskyEntitlements.isEmpty {
+            print("  RiskEnt : \(style.yellow(trust.riskyEntitlements.joined(separator: "; ")))")
+        }
+        if let sha256 {
+            print("  SHA-256 : \(sha256)")
+        }
         print("  CPU     : \(LimenCore.formatPercent(proc.cpuUsage))")
         print("  Memory  : \(LimenCore.formatBytes(proc.memoryBytes)) (\(LimenCore.formatPercent(proc.memoryPercent)))")
         print("  Threads : \(proc.threadCount)")
@@ -321,7 +352,7 @@ public struct ProcessesKillCommand: AsyncParsableCommand {
                 if !yes && !json {
                     let warn = level == .system ? " [SYSTEM PROCESS]" : ""
                     let sig = force ? "SIGKILL" : (escalate ? "SIGTERM→KILL" : "SIGTERM")
-                    if !SharedHelpers.promptConfirmation("Send \(sig) to \(proc?.name ?? "PID \(pid)") (\(pid))\(warn)?") {
+                    if !(try SharedHelpers.confirmOrFailNonInteractive("Send \(sig) to \(proc?.name ?? "PID \(pid)") (\(pid))\(warn)?")) {
                         outcomes.append(KillItem(pid: pid, name: proc?.name, result: .blocked(reason: "Cancelled by user")))
                         hasFailure = true
                         continue

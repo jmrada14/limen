@@ -19,6 +19,12 @@ public struct WiFiCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "wifi",
         abstract: "Inspect Wi-Fi link quality, scan nearby APs, and analyze RF channel congestion.",
+        discussion: """
+        EXAMPLES:
+          limen wifi status --json
+          limen wifi scan --band 5 --sort signal --json
+          limen wifi analyze --json
+        """,
         subcommands: [
             WiFiStatusCommand.self,
             WiFiScanCommand.self,

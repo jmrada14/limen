@@ -35,6 +35,12 @@ public struct NetworkMonitorCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "nm",
         abstract: "Interactive live network monitor (throughput sparklines, sockets, interfaces, Wi-Fi & health).",
+        discussion: """
+        EXAMPLES:
+          limen nm                     # Full-screen interactive TUI
+          limen nm --once --json       # Non-interactive single snapshot for agents
+          limen nm --probe --once --json
+        """,
         aliases: ["netmon"]
     )
 

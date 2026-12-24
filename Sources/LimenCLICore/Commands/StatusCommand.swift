@@ -18,7 +18,18 @@ import Glibc
 public struct StatusCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "status",
-        abstract: "Show a concise overview of processes, ports, network traffic, and anomalies."
+        abstract: "Show a concise overview of processes, ports, network traffic, and anomalies.",
+        discussion: """
+        EXAMPLES:
+          limen status
+          limen status --watch --interval 1
+          limen status --json --top 10 --compact
+          LIMEN_JSON_COMPACT=1 limen status --json
+
+        AGENT NOTES:
+          Default `--json` caps `processes` and `connections` (external ESTABLISHED only)
+          to `--top` (15) to stay token-efficient. Pass `--full` for unfiltered arrays.
+        """
     )
 
     @Flag(name: .shortAndLong, help: "Continuously refresh the status dashboard.")
@@ -26,6 +37,15 @@ public struct StatusCommand: AsyncParsableCommand {
 
     @Option(name: .shortAndLong, help: "Refresh interval in seconds when watching.")
     var interval: Double = 2.0
+
+    @Option(name: .long, help: "Max top processes and external connections in --json output (0 for all).")
+    var top: Int = 15
+
+    @Flag(name: .long, help: "Include full unfiltered processes, connections, and down interfaces in --json output.")
+    var full: Bool = false
+
+    @Flag(name: .long, help: "Emit single-line compact JSON (also enabled via LIMEN_JSON_COMPACT=1).")
+    var compact: Bool = false
 
     @Flag(name: .long, help: "Output JSON snapshot.")
     var json: Bool = false
@@ -51,6 +71,10 @@ public struct StatusCommand: AsyncParsableCommand {
             if json {
                 struct StatusPayload: Encodable {
                     let timestamp: Date
+                    let processCount: Int
+                    let listeningPortCount: Int
+                    let connectionCount: Int
+                    let externalConnectionCount: Int
                     let processes: [LimenProcess]
                     let connections: [NetworkConnection]
                     let listeningPorts: [LimenPort]
@@ -59,17 +83,30 @@ public struct StatusCommand: AsyncParsableCommand {
                     let interfaces: [NetworkInterface]
                     let anomalies: [Anomaly]
                 }
+                let externalConns = snapshot.connections.filter {
+                    $0.state == .established &&
+                    $0.remoteAddress != "127.0.0.1" &&
+                    $0.remoteAddress != "::1" &&
+                    $0.remoteAddress != "*"
+                }
+                let outProcs = (full || top == 0) ? snapshot.processes : Array(snapshot.processes.prefix(max(1, top)))
+                let outConns = (full || top == 0) ? snapshot.connections : Array(externalConns.prefix(max(1, top)))
+                let outIfaces = full ? interfaces : interfaces.filter(\.isUp)
                 let payload = StatusPayload(
                     timestamp: snapshot.timestamp,
-                    processes: snapshot.processes,
-                    connections: snapshot.connections,
+                    processCount: snapshot.processCount,
+                    listeningPortCount: snapshot.listeningPortCount,
+                    connectionCount: snapshot.connectionCount,
+                    externalConnectionCount: externalConns.count,
+                    processes: outProcs,
+                    connections: outConns,
                     listeningPorts: snapshot.listeningPorts,
                     portSummary: snapshot.portSummary,
                     networkStats: snapshot.networkStats,
-                    interfaces: interfaces,
+                    interfaces: outIfaces,
                     anomalies: anomalies
                 )
-                try JSONOutput.printJSON(payload)
+                try JSONOutput.printJSON(payload, compact: compact)
             } else {
                 if watch {
                     print("\u{1B}[H\u{1B}[2J", terminator: "")

@@ -20,6 +20,24 @@ public struct PacketCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "pkt",
         abstract: "Capture, filter, dissect, reassemble, and analyze packets (Wireshark-class native toolkit).",
+        discussion: """
+        EXAMPLES:
+          limen pkt interfaces --json
+          sudo limen pkt capture -i en0 -c 200 -f "tcp port 443" -w out.pcap
+          limen pkt read out.pcap -Y "dns || tls" --json
+          limen pkt read out.pcap -e ip.dst -e tls.handshake.ja3 --header
+          limen pkt expert out.pcap --json
+          limen pkt follow out.pcap --stream 0 --format ascii
+
+        FILTER TIPS:
+          -f <bpf>      Kernel BPF filter (e.g. 'tcp and port 443', 'udp port 53')
+          -Y <display>  Wireshark-style filter (e.g. 'http || dns || tcp.flags.rst == 1')
+          -e <field>    Repeatable field extraction (see `limen capabilities --json`)
+
+        AGENT NOTES:
+          Always pass `-c <N>` or `--duration <sec>` with `pkt capture`.
+          Use `pkt read` / `pkt expert` / `pkt stats` / `pkt follow` instead of `pkt tui`.
+        """,
         subcommands: [
             PacketInterfacesCommand.self,
             PacketCaptureCommand.self,
