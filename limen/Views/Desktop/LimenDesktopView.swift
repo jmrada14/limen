@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
 struct LimenDesktopView: View {
     @ObservedObject var store: LimenDesktopStore
     @ObservedObject var packetStore: PacketAnalyzerStore
+    @ObservedObject var aiAssistant: LimenAIAssistant
 
     var body: some View {
         NavigationSplitView {
@@ -78,6 +79,8 @@ struct LimenDesktopView: View {
                     WiFiSecurityView(store: store)
                 case .packets:
                     PacketAnalyzerView(store: packetStore)
+                case .assistant:
+                    AIAssistantView(assistant: aiAssistant, desktopStore: store, packetStore: packetStore)
                 }
             }
             .navigationTitle("Limen — \(store.selectedSection.rawValue)")

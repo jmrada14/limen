@@ -18,6 +18,7 @@ enum DesktopSection: String, CaseIterable, Identifiable {
     case surface = "Ports & Processes"
     case wifi = "Wi-Fi Security"
     case packets = "Packet Analyzer"
+    case assistant = "AI Assistant"
 
     var id: String { rawValue }
 
@@ -29,6 +30,7 @@ enum DesktopSection: String, CaseIterable, Identifiable {
         case .surface: return "lock.shield"
         case .wifi: return "wifi"
         case .packets: return "magnifyingglass.circle"
+        case .assistant: return "sparkles"
         }
     }
 }

@@ -13,11 +13,12 @@ import SwiftUI
 struct LimenApp: App {
     @StateObject private var desktopStore = LimenDesktopStore()
     @StateObject private var packetStore = PacketAnalyzerStore()
+    @StateObject private var aiAssistant = LimenAIAssistant()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         WindowGroup("Limen", id: "desktop") {
-            LimenDesktopView(store: desktopStore, packetStore: packetStore)
+            LimenDesktopView(store: desktopStore, packetStore: packetStore, aiAssistant: aiAssistant)
         }
         .defaultSize(width: 1160, height: 740)
         .commands {
@@ -35,6 +36,8 @@ struct LimenApp: App {
                     .keyboardShortcut("5", modifiers: .command)
                 Button("Packet Analyzer") { desktopStore.selectedSection = .packets }
                     .keyboardShortcut("6", modifiers: .command)
+                Button("AI Assistant") { desktopStore.selectedSection = .assistant }
+                    .keyboardShortcut("7", modifiers: .command)
                 Divider()
                 Button(desktopStore.isMonitoring ? "Pause Monitoring" : "Resume Monitoring") {
                     desktopStore.toggleMonitoring()
