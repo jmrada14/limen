@@ -38,6 +38,8 @@ public final class AnomalyDetectionService: @unchecked Sendable {
     private var activeAnomalies: [Anomaly] = []
     private var anomalyHistory: [Anomaly] = []
     private let maxHistorySize = 100
+    private var mutedRuleKeys: Set<String> = []
+    private var occurrenceTracker: [String: (firstSeen: Date, count: Int)] = [:]
 
     // Sample counter for baseline initialization
     private var sampleCount: Int = 0
@@ -93,15 +95,50 @@ public final class AnomalyDetectionService: @unchecked Sendable {
         updateNetworkBaseline(networkStats, connectionCount: connections.count)
         portBaseline.update(ports: ports)
 
-        // Update active anomalies
-        activeAnomalies = detectedAnomalies
+        // Filter muted rules and deduplicate within this tick
+        var seenTickKeys = Set<String>()
+        var processedAnomalies: [Anomaly] = []
+        processedAnomalies.reserveCapacity(detectedAnomalies.count)
 
-        // Add to history
-        for anomaly in detectedAnomalies {
+        for raw in detectedAnomalies {
+            guard !mutedRuleKeys.contains(raw.ruleMuteKey) else { continue }
+            let key = raw.deduplicationKey
+            guard seenTickKeys.insert(key).inserted else { continue }
+
+            let updated: Anomaly
+            if let prev = occurrenceTracker[key] {
+                let nextCount = prev.count + 1
+                occurrenceTracker[key] = (prev.firstSeen, nextCount)
+                updated = raw.withOccurrence(firstSeen: prev.firstSeen, timestamp: raw.timestamp, count: nextCount)
+            } else {
+                occurrenceTracker[key] = (raw.timestamp, 1)
+                updated = raw
+            }
+            processedAnomalies.append(updated)
+        }
+
+        // Update active anomalies
+        activeAnomalies = processedAnomalies
+
+        // Deduplicate history by deduplicationKey (move updated entries to index 0)
+        for anomaly in processedAnomalies {
+            let key = anomaly.deduplicationKey
+            if let existingIdx = anomalyHistory.firstIndex(where: { $0.deduplicationKey == key }) {
+                anomalyHistory.remove(at: existingIdx)
+            }
             anomalyHistory.insert(anomaly, at: 0)
         }
         if anomalyHistory.count > maxHistorySize {
             anomalyHistory = Array(anomalyHistory.prefix(maxHistorySize))
+        }
+
+        // Prune occurrenceTracker if it grows beyond 512 entries
+        if occurrenceTracker.count > 512 {
+            var keepKeys = Set(processedAnomalies.map(\.deduplicationKey))
+            for item in anomalyHistory {
+                keepKeys.insert(item.deduplicationKey)
+            }
+            occurrenceTracker = occurrenceTracker.filter { keepKeys.contains($0.key) }
         }
 
         // Update previous state
@@ -116,7 +153,7 @@ public final class AnomalyDetectionService: @unchecked Sendable {
         }
         previousConnectionsByProcess = connByProcess
 
-        return detectedAnomalies
+        return processedAnomalies
     }
 
     /// Get currently active anomalies
@@ -145,6 +182,45 @@ public final class AnomalyDetectionService: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         anomalyHistory.removeAll()
+        let activeKeys = Set(activeAnomalies.map(\.deduplicationKey))
+        occurrenceTracker = occurrenceTracker.filter { activeKeys.contains($0.key) }
+    }
+
+    /// Mute a PID-independent anomaly rule and remove matching active entries.
+    public func muteRule(_ ruleKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        mutedRuleKeys.insert(ruleKey)
+        activeAnomalies.removeAll { $0.ruleMuteKey == ruleKey }
+    }
+
+    /// Unmute a previously muted anomaly rule.
+    public func unmuteRule(_ ruleKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        mutedRuleKeys.remove(ruleKey)
+    }
+
+    /// Replace the full set of muted rules (e.g., when loading persisted preferences).
+    public func setMutedRules(_ keys: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        mutedRuleKeys = keys
+        activeAnomalies.removeAll { keys.contains($0.ruleMuteKey) }
+    }
+
+    /// Return the currently muted rule keys.
+    public func getMutedRules() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return mutedRuleKeys
+    }
+
+    /// Clear all muted rules.
+    public func clearMutedRules() {
+        lock.lock()
+        defer { lock.unlock() }
+        mutedRuleKeys.removeAll()
     }
 
     /// Reset all baselines
@@ -312,23 +388,24 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 
         // Skip kernel threads on Linux (they never have an executable path).
         let isLinuxKernelThread = process.parentId == 2 || name == "kthreadd"
-        #if os(Linux)
-        let isUnprivilegedForeignProc = geteuid() != 0 && process.userId != geteuid()
-        #else
-        let isUnprivilegedForeignProc = false
-        #endif
+        let currentEuid = UInt32(geteuid())
+        let isUnprivilegedForeignProc = currentEuid != 0 && process.userId != currentEuid
+        let trustStatus = CodeSignatureInspector.inspect(pid: process.id, startTime: process.startTime).status
+        let isAppleSigned = trustStatus == .appleSigned
 
-        // Process with no path (could be hidden)
-        if process.path == nil && !isLinuxKernelThread && !isUnprivilegedForeignProc {
+        // Process with no path (could be hidden) — skip foreign PIDs when unprivileged and Apple-signed daemons.
+        if process.path == nil && !isLinuxKernelThread && !isUnprivilegedForeignProc && !isAppleSigned {
             suspiciousReasons.append("no executable path")
         }
 
         // Process running as root from unusual location
+        var hasRootTempPathViolation = false
         if process.userId == 0, let path = process.path {
             let suspiciousPaths = ["/tmp/", "/var/tmp/", "/Users/", "/private/tmp/"]
             for suspPath in suspiciousPaths {
                 if path.hasPrefix(suspPath) {
                     suspiciousReasons.append("root process in \(suspPath)")
+                    hasRootTempPathViolation = true
                     break
                 }
             }
@@ -336,13 +413,19 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 
         // Process with suspicious name patterns matched on token boundaries
         // (avoids matching substrings like 'nc' inside 'cmdlauncher' or 'sync_wq').
-        let suspiciousPatterns: Set<String> = ["nc", "ncat", "netcat", "socat", "reverse", "shell", "backdoor", "exploit", "payload"]
-        let tokens = name.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        for token in tokens {
-            if suspiciousPatterns.contains(token) {
-                suspiciousReasons.append("suspicious name pattern '\(token)'")
-                break
+        if !isAppleSigned {
+            let suspiciousPatterns: Set<String> = ["nc", "ncat", "netcat", "socat", "reverse", "shell", "backdoor", "exploit", "payload"]
+            let tokens = name.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            for token in tokens {
+                if suspiciousPatterns.contains(token) {
+                    suspiciousReasons.append("suspicious name pattern '\(token)'")
+                    break
+                }
             }
+        }
+
+        if isAppleSigned && !hasRootTempPathViolation {
+            return nil
         }
 
         guard !suspiciousReasons.isEmpty else { return nil }
@@ -480,9 +563,32 @@ public final class AnomalyDetectionService: @unchecked Sendable {
     private func detectPortAnomalies(_ ports: [Port], includeBaselineChecks: Bool) -> [Anomaly] {
         var anomalies: [Anomaly] = []
 
-        for port in ports {
+        // Deduplicate dual-stack IPv4 + IPv6 listening entries by (port, proto, pid),
+        // preferring any LAN-exposed bind entry if both loopback and wildcard exist.
+        var dedupListening: [String: Port] = [:]
+        dedupListening.reserveCapacity(ports.count)
+        for port in ports where port.state == .listening {
+            let key = "\(port.number)|\(port.protocol.rawValue)|\(port.pid ?? -1)"
+            if let existing = dedupListening[key] {
+                if !Self.isLANExposedAddress(existing.address) && Self.isLANExposedAddress(port.address) {
+                    dedupListening[key] = port
+                }
+            } else {
+                dedupListening[key] = port
+            }
+        }
+
+        let systemProcesses = [
+            "launchd", "kernel_task", "mDNSResponder", "rapportd", "sharingd",
+            "configd", "netbiosd", "kdc", "cupsd", "WiFiAgent", "ControlCenter",
+            "AirPlayXPCHelper", "httpd", "nginx", "apache", "systemd", "sshd",
+            "dnsmasq", "chronyd", "ntpd",
+        ]
+        let knownServices: Set<UInt16> = [22, 53, 67, 68, 80, 88, 111, 123, 137, 138, 139, 443, 445, 515, 548, 631]
+
+        for port in dedupListening.values {
             // New listening port detection (baseline-relative)
-            if includeBaselineChecks && config.alertOnNewListeningPorts && port.state == .listening {
+            if includeBaselineChecks && config.alertOnNewListeningPorts {
                 if portBaseline.isNewPort(port.number, protocol: port.protocol.rawValue) {
                     let severity: AnomalySeverity = port.number < config.privilegedPortThreshold ? .high : .medium
 
@@ -504,36 +610,59 @@ public final class AnomalyDetectionService: @unchecked Sendable {
                 }
             }
 
-            // Privileged port opened by non-system process
-            if port.number < config.privilegedPortThreshold && port.state == .listening {
+            // Privileged port opened by non-system / untrusted process
+            if port.number < config.privilegedPortThreshold && !knownServices.contains(port.number) {
                 if let processName = port.processName {
-                    let systemProcesses = ["launchd", "kernel_task", "mDNSResponder", "httpd", "nginx", "apache"]
-                    if !systemProcesses.contains(where: { processName.lowercased().contains($0.lowercased()) }) {
-                        // Check if this is a known service
-                        let knownServices: [UInt16] = [22, 80, 443, 53, 67, 68, 123, 5353]
-                        if !knownServices.contains(port.number) {
-                            anomalies.append(Anomaly(
-                                type: .privilegedPort,
-                                severity: .critical,
-                                title: "Privileged Port: \(port.number)",
-                                description: "Non-system process \(processName) listening on privileged port \(port.number)",
-                                details: .port(PortAnomalyDetails(
-                                    port: port.number,
-                                    protocol: port.protocol.rawValue,
-                                    processName: processName,
-                                    pid: port.pid,
-                                    isPrivileged: true
-                                )),
-                                relatedPid: port.pid,
-                                relatedPort: port.number
-                            ))
+                    let isKnownSystem = systemProcesses.contains(where: {
+                        processName.lowercased().contains($0.lowercased())
+                    })
+                    let isLANExposed = Self.isLANExposedAddress(port.address)
+                    var emitSeverity: AnomalySeverity? = nil
+
+                    #if os(macOS)
+                    if let pid = port.pid, pid > 0 {
+                        let trust = CodeSignatureInspector.inspect(pid: pid)
+                        switch trust.status {
+                        case .appleSigned:
+                            emitSeverity = nil
+                        case .developerSigned:
+                            emitSeverity = isLANExposed ? .medium : nil
+                        case .unsigned, .invalid, .adHoc:
+                            emitSeverity = .critical
+                        case .unknown:
+                            emitSeverity = isKnownSystem ? nil : .critical
                         }
+                    } else if !isKnownSystem {
+                        emitSeverity = .critical
+                    }
+                    #else
+                    if !isKnownSystem {
+                        emitSeverity = .critical
+                    }
+                    #endif
+
+                    if let severity = emitSeverity {
+                        anomalies.append(Anomaly(
+                            type: .privilegedPort,
+                            severity: severity,
+                            title: "Privileged Port: \(port.number)",
+                            description: "Non-system process \(processName) listening on privileged port \(port.number)",
+                            details: .port(PortAnomalyDetails(
+                                port: port.number,
+                                protocol: port.protocol.rawValue,
+                                processName: processName,
+                                pid: port.pid,
+                                isPrivileged: true
+                            )),
+                            relatedPid: port.pid,
+                            relatedPort: port.number
+                        ))
                     }
                 }
             }
 
             // Suspicious port detection
-            if config.suspiciousPorts.contains(port.number) && port.state == .listening {
+            if config.suspiciousPorts.contains(port.number) {
                 anomalies.append(Anomaly(
                     type: .unusualPortActivity,
                     severity: .high,

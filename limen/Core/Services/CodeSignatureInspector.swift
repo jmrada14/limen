@@ -26,19 +26,25 @@ public struct BinaryTrustInfo: Sendable, Codable, Equatable {
     public let teamIdentifier: String?
     public let isHardenedRuntime: Bool
     public let summary: String
+    public let entitlements: [String: String]
+    public let riskyEntitlements: [String]
 
     nonisolated public init(
         status: BinaryTrustStatus,
         signingIdentifier: String?,
         teamIdentifier: String?,
         isHardenedRuntime: Bool,
-        summary: String
+        summary: String,
+        entitlements: [String: String] = [:],
+        riskyEntitlements: [String] = []
     ) {
         self.status = status
         self.signingIdentifier = signingIdentifier
         self.teamIdentifier = teamIdentifier
         self.isHardenedRuntime = isHardenedRuntime
         self.summary = summary
+        self.entitlements = entitlements
+        self.riskyEntitlements = riskyEntitlements
     }
 }
 
@@ -48,20 +54,26 @@ public enum CodeSignatureInspector {
         let startEpoch: Int64
     }
 
-    private final class TrustCache: @unchecked Sendable {
+    private struct PathCacheKey: Hashable {
+        let path: String
+        let modEpoch: Int64
+        let size: UInt64
+    }
+
+    private final class TrustCache<Key: Hashable>: @unchecked Sendable {
         private let lock = NSLock()
-        private var storage: [CacheKey: BinaryTrustInfo] = [:]
+        private var storage: [Key: BinaryTrustInfo] = [:]
         private let maxEntries = 2048
 
         nonisolated init() {}
 
-        nonisolated func get(_ key: CacheKey) -> BinaryTrustInfo? {
+        nonisolated func get(_ key: Key) -> BinaryTrustInfo? {
             lock.lock()
             defer { lock.unlock() }
             return storage[key]
         }
 
-        nonisolated func set(_ value: BinaryTrustInfo, for key: CacheKey) {
+        nonisolated func set(_ value: BinaryTrustInfo, for key: Key) {
             lock.lock()
             defer { lock.unlock() }
             if storage.count >= maxEntries {
@@ -71,7 +83,8 @@ public enum CodeSignatureInspector {
         }
     }
 
-    private static let cache = TrustCache()
+    private static let cache = TrustCache<CacheKey>()
+    private static let pathCache = TrustCache<PathCacheKey>()
 
     nonisolated public static func inspect(pid: Int32, startTime: Date? = nil) -> BinaryTrustInfo {
         guard pid > 0 else {
@@ -92,6 +105,30 @@ public enum CodeSignatureInspector {
 
         let info = inspectUncached(pid: pid)
         cache.set(info, for: key)
+        return info
+    }
+
+    nonisolated public static func inspect(path: String) -> BinaryTrustInfo {
+        guard !path.isEmpty else {
+            return BinaryTrustInfo(
+                status: .unknown,
+                signingIdentifier: nil,
+                teamIdentifier: nil,
+                isHardenedRuntime: false,
+                summary: "Unknown"
+            )
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let modEpoch = (attrs?[.modificationDate] as? Date).map { Int64($0.timeIntervalSince1970) } ?? 0
+        let fileSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        let key = PathCacheKey(path: path, modEpoch: modEpoch, size: fileSize)
+        if let cached = pathCache.get(key) {
+            return cached
+        }
+
+        let info = inspectUncached(path: path)
+        pathCache.set(info, for: key)
         return info
     }
 
@@ -151,6 +188,60 @@ public enum CodeSignatureInspector {
             )
         }
 
+        return classifyStaticCode(staticCode, validityCode: code)
+        #else
+        return BinaryTrustInfo(
+            status: .unknown,
+            signingIdentifier: nil,
+            teamIdentifier: nil,
+            isHardenedRuntime: false,
+            summary: "Unknown"
+        )
+        #endif
+    }
+
+    nonisolated private static func inspectUncached(path: String) -> BinaryTrustInfo {
+        #if os(macOS) && canImport(Security)
+        var staticCodeRef: SecStaticCode?
+        let url = URL(fileURLWithPath: path) as CFURL
+        let status = SecStaticCodeCreateWithPath(url, SecCSFlags(), &staticCodeRef)
+        if status == errSecCSUnsigned {
+            return BinaryTrustInfo(
+                status: .unsigned,
+                signingIdentifier: nil,
+                teamIdentifier: nil,
+                isHardenedRuntime: false,
+                summary: "Unsigned Binary"
+            )
+        }
+
+        guard status == errSecSuccess, let staticCode = staticCodeRef else {
+            return BinaryTrustInfo(
+                status: .unknown,
+                signingIdentifier: nil,
+                teamIdentifier: nil,
+                isHardenedRuntime: false,
+                summary: "Unknown"
+            )
+        }
+
+        return classifyStaticCode(staticCode, validityCode: nil)
+        #else
+        return BinaryTrustInfo(
+            status: .unknown,
+            signingIdentifier: nil,
+            teamIdentifier: nil,
+            isHardenedRuntime: false,
+            summary: "Unknown"
+        )
+        #endif
+    }
+
+    #if os(macOS) && canImport(Security)
+    nonisolated private static func classifyStaticCode(
+        _ staticCode: SecStaticCode,
+        validityCode: SecCode?
+    ) -> BinaryTrustInfo {
         var cfInfo: CFDictionary?
         let infoStatus = SecCodeCopySigningInformation(
             staticCode,
@@ -186,14 +277,55 @@ public enum CodeSignatureInspector {
         let isAdHoc = (flags & 0x0002) != 0          // kSecCodeSignatureAdhoc
         let isHardenedRuntime = (flags & 0x10000) != 0 // kSecCodeSignatureRuntime
 
-        let validityStatus = SecCodeCheckValidity(code, SecCSFlags(), nil)
+        // Extract Mach-O entitlements and highlight risky security flags.
+        var extractedEntitlements: [String: String] = [:]
+        var riskyEntitlements: [String] = []
+        if let rawEnts = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] {
+            let riskyMap: [(String, String)] = [
+                ("com.apple.security.cs.disable-library-validation", "Disable Library Validation (dylib hijack risk)"),
+                ("com.apple.security.cs.allow-dyld-environment-variables", "Allow DYLD_* Environment Variables"),
+                ("com.apple.security.cs.allow-unsigned-executable-memory", "Allow Unsigned Executable Memory (RWX)"),
+                ("com.apple.security.get-task-allow", "Get-Task-Allow (debugger/injection attachable)"),
+                ("com.apple.private.security.no-sandbox", "Private No-Sandbox Entitlement"),
+            ]
+            for (entKey, description) in riskyMap {
+                if (rawEnts[entKey] as? Bool) == true {
+                    riskyEntitlements.append(description)
+                }
+            }
+            for key in rawEnts.keys.sorted().prefix(32) {
+                let val = rawEnts[key]
+                if let b = val as? Bool {
+                    extractedEntitlements[key] = b ? "true" : "false"
+                } else if let s = val as? String {
+                    extractedEntitlements[key] = s
+                } else if let arr = val as? [Any] {
+                    let preview = arr.prefix(3).map { "\($0)" }.joined(separator: ", ")
+                    extractedEntitlements[key] = arr.count > 3 ? "[\(arr.count)] \(preview)…" : "[\(preview)]"
+                } else if let num = val as? NSNumber {
+                    extractedEntitlements[key] = num.stringValue
+                } else {
+                    extractedEntitlements[key] = "set"
+                }
+            }
+        }
+
+        let validityStatus: OSStatus
+        if let validityCode {
+            validityStatus = SecCodeCheckValidity(validityCode, SecCSFlags(), nil)
+        } else {
+            validityStatus = SecStaticCodeCheckValidity(staticCode, SecCSFlags(), nil)
+        }
+
         if validityStatus == errSecCSUnsigned {
             return BinaryTrustInfo(
                 status: .unsigned,
                 signingIdentifier: signingId,
                 teamIdentifier: teamId,
                 isHardenedRuntime: isHardenedRuntime,
-                summary: "Unsigned Binary"
+                summary: "Unsigned Binary",
+                entitlements: extractedEntitlements,
+                riskyEntitlements: riskyEntitlements
             )
         }
 
@@ -204,7 +336,9 @@ public enum CodeSignatureInspector {
                 signingIdentifier: signingId,
                 teamIdentifier: teamId,
                 isHardenedRuntime: isHardenedRuntime,
-                summary: summary
+                summary: summary,
+                entitlements: extractedEntitlements,
+                riskyEntitlements: riskyEntitlements
             )
         }
 
@@ -215,7 +349,9 @@ public enum CodeSignatureInspector {
                 signingIdentifier: signingId,
                 teamIdentifier: teamId,
                 isHardenedRuntime: isHardenedRuntime,
-                summary: summary
+                summary: summary,
+                entitlements: extractedEntitlements,
+                riskyEntitlements: riskyEntitlements
             )
         }
 
@@ -225,7 +361,9 @@ public enum CodeSignatureInspector {
                 signingIdentifier: signingId,
                 teamIdentifier: teamId,
                 isHardenedRuntime: isHardenedRuntime,
-                summary: "Developer Signed (Team \(teamId))"
+                summary: "Developer Signed (Team \(teamId))",
+                entitlements: extractedEntitlements,
+                riskyEntitlements: riskyEntitlements
             )
         }
 
@@ -235,7 +373,9 @@ public enum CodeSignatureInspector {
                 signingIdentifier: signingId,
                 teamIdentifier: nil,
                 isHardenedRuntime: isHardenedRuntime,
-                summary: "Apple Signed (\(signingId))"
+                summary: "Apple Signed (\(signingId))",
+                entitlements: extractedEntitlements,
+                riskyEntitlements: riskyEntitlements
             )
         }
 
@@ -246,16 +386,10 @@ public enum CodeSignatureInspector {
             signingIdentifier: signingId,
             teamIdentifier: nil,
             isHardenedRuntime: isHardenedRuntime,
-            summary: summary
+            summary: summary,
+            entitlements: extractedEntitlements,
+            riskyEntitlements: riskyEntitlements
         )
-        #else
-        return BinaryTrustInfo(
-            status: .unknown,
-            signingIdentifier: nil,
-            teamIdentifier: nil,
-            isHardenedRuntime: false,
-            summary: "Unknown"
-        )
-        #endif
     }
+    #endif
 }

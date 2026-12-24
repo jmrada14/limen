@@ -89,6 +89,8 @@ public struct Anomaly: Identifiable, Hashable, Sendable, Codable {
     public let severity: AnomalySeverity
     public let category: AnomalyCategory
     public let timestamp: Date
+    public let firstSeen: Date
+    public let occurrenceCount: Int
     public let title: String
     public let description: String
     public let details: AnomalyDetails
@@ -101,6 +103,8 @@ public struct Anomaly: Identifiable, Hashable, Sendable, Codable {
         type: AnomalyType,
         severity: AnomalySeverity? = nil,
         timestamp: Date = Date(),
+        firstSeen: Date? = nil,
+        occurrenceCount: Int = 1,
         title: String,
         description: String,
         details: AnomalyDetails = .none,
@@ -113,12 +117,49 @@ public struct Anomaly: Identifiable, Hashable, Sendable, Codable {
         self.severity = severity ?? type.defaultSeverity
         self.category = type.category
         self.timestamp = timestamp
+        self.firstSeen = firstSeen ?? timestamp
+        self.occurrenceCount = max(1, occurrenceCount)
         self.title = title
         self.description = description
         self.details = details
         self.relatedPid = relatedPid
         self.relatedPort = relatedPort
         self.relatedAddress = relatedAddress
+    }
+
+    public var deduplicationKey: String {
+        "\(type.rawValue)|\(relatedPid ?? -1)|\(relatedPort ?? 0)|\(relatedAddress ?? "")|\(title)"
+    }
+
+    /// PID-independent mute key so muted rules survive process restarts.
+    public var ruleMuteKey: String {
+        switch details {
+        case .process(let p):
+            return "\(type.rawValue)|proc:\(p.processName.lowercased())"
+        case .port(let p):
+            return "\(type.rawValue)|port:\(p.port)|proc:\((p.processName ?? "").lowercased())"
+        case .network(let n):
+            return "\(type.rawValue)|net:\((n.processName ?? "").lowercased()):\(n.remotePort ?? 0)"
+        case .none:
+            return "\(type.rawValue)|\(title)"
+        }
+    }
+
+    public func withOccurrence(firstSeen: Date, timestamp: Date, count: Int) -> Anomaly {
+        Anomaly(
+            id: id,
+            type: type,
+            severity: severity,
+            timestamp: timestamp,
+            firstSeen: firstSeen,
+            occurrenceCount: count,
+            title: title,
+            description: description,
+            details: details,
+            relatedPid: relatedPid,
+            relatedPort: relatedPort,
+            relatedAddress: relatedAddress
+        )
     }
 }
 
