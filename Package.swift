@@ -23,7 +23,11 @@ let package = Package(
     targets: [
         .target(
             name: "LimenCore",
-            path: "limen/Core"
+            path: "limen/Core",
+            linkerSettings: [
+                .linkedFramework("CoreWLAN", .when(platforms: [.macOS])),
+                .linkedFramework("Accelerate", .when(platforms: [.macOS])),
+            ]
         ),
         .target(
             name: "LimenCLICore",

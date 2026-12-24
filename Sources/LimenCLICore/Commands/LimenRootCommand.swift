@@ -17,15 +17,20 @@ import Glibc
 public struct LimenRootCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "limen",
-        abstract: "Fast system, network, and port monitoring CLI with interactive port termination.",
-        version: "1.1.0",
+        abstract: "Fast system, network, Wi-Fi, and port monitoring CLI with interactive pickers and diagnostics.",
+        version: "1.2.0",
         subcommands: [
             KillPortCommand.self,
+            KillProcessCommand.self,
             PortsCommand.self,
             ProcessesCommand.self,
+            NetworkMonitorCommand.self,
             NetworkCommand.self,
+            PacketCommand.self,
+            WiFiCommand.self,
             StatusCommand.self,
             AnomaliesCommand.self,
+            CompletionsCommand.self,
         ],
         defaultSubcommand: StatusCommand.self
     )
