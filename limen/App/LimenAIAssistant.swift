@@ -8,10 +8,13 @@
 
 import Combine
 import Foundation
+import os
 import SwiftUI
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
+
+private let aiLogger = Logger(subsystem: "com.ks.limen", category: "AI")
 
 struct AssistantMessage: Identifiable, Equatable {
     enum Role: Equatable {
@@ -165,7 +168,7 @@ final class LimenAIAssistant: ObservableObject {
         errorMessage = nil
         messages.append(AssistantMessage(role: .user, content: trimmed))
         let assistantId = UUID()
-        messages.append(AssistantMessage(role: .assistant, content: ""))
+        messages.append(AssistantMessage(id: assistantId, role: .assistant, content: ""))
         isGenerating = true
 
         let contextSnapshot = buildCompactSecurityContext(
@@ -237,16 +240,23 @@ final class LimenAIAssistant: ObservableObject {
         prompt: String,
         assistantId: UUID
     ) async throws -> String {
+        aiLogger.info("Starting streamResponse promptChars=\(prompt.count)")
         let stream = session.streamResponse(to: prompt)
         var latest = ""
+        var chunks = 0
         for try await partial in stream {
-            if Task.isCancelled { break }
+            if Task.isCancelled {
+                aiLogger.info("Stream cancelled after \(chunks) chunks")
+                break
+            }
+            chunks += 1
             let text = partial.content
             if !text.isEmpty {
                 latest = text
                 updateMessage(id: assistantId, content: text)
             }
         }
+        aiLogger.info("Stream finished chunks=\(chunks) finalChars=\(latest.count)")
         return latest
     }
     #endif
