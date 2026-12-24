@@ -1,53 +1,100 @@
 # Limen
 
-A fast, lightweight system monitoring suite for macOS (menu bar app + native CLI) and Linux (native CLI). Limen monitors running processes, network connections, interfaces, and open ports with safety-guarded process termination and built-in anomaly detection.
+A fast, Apple Silicon-optimized **defensive system & network security suite**, **Wireshark-class packet analyzer**, and **active containment toolkit** for **macOS** (native SwiftUI desktop app + menu bar companion + CLI) and **Linux** (native CLI), powered by a shared `LimenCore` engine.
 
-## Features
+Built for both humans and AI agents: every capability is accessible through the minimalist macOS desktop app (`⌘1`–`⌘9`), interactive terminal TUIs, deterministic compact `--json` CLI commands, and a ready-to-use Agent Skill (`.agents/skills/limen/`).
 
-### Native `limen` CLI & Interactive Pickers (`limen kp`, `limen pk`)
-- **`limen kp`** (alias `kill-port`): Interactive full-screen multi-select port killer showing port, protocol, state, address, PID, process name, user, CPU%, memory, active connection count, safety classification, and service name. Includes a live bottom inspector pane displaying full endpoint, PPID, uptime, thread count, executable path/command line, safety details, and sibling ports sharing the same PID.
-  - Multi-select ports with `Space` (or `a` for all closable non-system ports), live filter with `/`, toggle `SIGTERM (-15)` / `SIGKILL (-9)` with `f`, toggle auto-escalation (`SIGTERM → SIGKILL`) with `e`, toggle listening/all with `l`, refresh with `r`, and press `Enter` to terminate (deduplicated by PID).
-  - Critical system ports are locked and skipped automatically; system ports trigger an inline confirmation warning.
-  - Flicker-free cursor-home/line-clear rendering, `SIGWINCH` live resize redraw, and async-signal-safe `SIGTERM`/`SIGHUP`/`SIGQUIT` terminal restoration.
-  - Direct non-interactive mode: `limen kp 3000 8080 -y` (or `-e`/`--escalate`).
-- **`limen pk`** (alias `kill-process`, also **`limen ps -i`**): Interactive multi-select process killer with live sort cycling (`s`), search filter (`/`), signal/escalation toggles (`f`/`e`), critical process locking, inline confirmation for system/important processes, and bottom process inspector pane. Also accepts direct PID arguments (`limen pk 1234 5678 -y`).
-- **`limen ports`**: `list` (default), `info <port>`, `close <ports...>` (including `--all-non-critical` and `--escalate`).
-- **`limen ps`**: `list` (default, with `--sample`, `--tree`, `-i`/`--interactive`), `info <pid>`, `kill <pids...>` (with `--escalate`).
-- **`limen nm`** (aliases `netmon`, **`limen net monitor`**): Interactive full-screen live network monitor featuring RX/TX throughput sparklines, 4 live tabs (`1 Connections`, `2 Processes`, `3 Interfaces`, `4 Wi-Fi & Health`), live filtering (`/`), sort cycling (`s`), interface scope cycling (`i`), reverse DNS toggle (`d`), pause (`Space`), active diagnostic probing (`p`), and contextual inspector pane. Supports `--once` and `--json`.
-- **`limen wifi`** (also **`limen net wifi`**): `status` (default, with `--watch`), `scan` (nearby APs with `--band` and `--sort`), and `analyze` (RF channel overlap/congestion scoring, `1/6/11` and 5/6 GHz recommendations, signal/SNR/security findings, and health score). Uses CoreWLAN + cached `system_profiler SPAirPortDataType` on macOS, and `/sys/class/net` + `/proc/net/wireless` + optional `iw`/`nmcli` on Linux.
-- **`limen net`**: `connections` (default, with optional `--resolve`), `interfaces` (with `-r`/`--rates` and error/drop counters), `stats` (with sparklines, socket state counts, top talkers, and `--watch`), `monitor`, `analyze` (aliases `diag`, `doctor`: route/DNS/gateway/WAN latency, jitter, loss, socket health, and Wi-Fi diagnostics), `ping` (alias `probe`: ICMP or non-blocking TCP RTT/p95/jitter/loss), and `wifi`.
-- **`limen pkt`** (aliases `shark`, `packet`): Wireshark-class native packet analysis suite:
-  - `interfaces` (`devs`): Lists capture-capable interfaces via dynamic zero-header `libpcap` plus the detected hardware acceleration profile (CPU brand, arch, P/E core counts, cache line, ring buffer size).
-  - `capture` (`cap`): Live packet capture with BPF filters (`-f`), Wireshark-style display filters (`-Y`), tshark-style field extraction (`-e`, `--separator`, `--header`), PID/process attribution (native `DLT_PKTAP` on macOS + `SocketSnapshotService` fallback), custom kernel ring buffer (`-B`), rotating PCAP ring-buffer export (`--ring-size-mb`, `--ring-files`), `-V`, `-x`, and NDJSON `--json`.
-  - `read` (`inspect`): Auto-detecting `.pcap`/`.pcapng` reader (memory-mapped `.alwaysMapped` + `POSIX_MADV_SEQUENTIAL` + parallel P-core batch dissection) with BPF (`-f`), display filters (`-Y`), `--proto`, `-e` field extraction, `-V`, `-x`, `--tui`, filtered PCAP export (`-w`), and `--json`.
-  - `tui` (`ui`): Interactive 3-pane terminal inspector (Packet List + expandable Protocol Tree + synchronized Hex/ASCII view highlighting selected `ByteSpan`), live `/` display filter editing, `s` Follow Stream overlay, and `e` Expert Info overlay with `Enter` jump-to-frame (offline or live).
-  - `follow` (`stream`): Stateful TCP/UDP/HTTP stream reassembly with RFC 1982 wraparound ordering, retransmission deduplication, out-of-order reordering, chunked HTTP decoding, and automatic secret header redaction (`--list`, `--stream`, `--udp`, `--format ascii|hex|http`, `--no-redact`, `--json`).
-  - `stats` (`stat`): Protocol hierarchy tree, conversations, endpoints, I/O graph sparklines (`Accelerate`/`vDSP` accelerated on macOS), and DNS (with RTT)/TLS/HTTP summaries (`--mode`, `--interval`, `--limit`, `-Y`, `--json`).
-  - `expert` (`analyze`, `diag`): Stateful TCP sequence analyzer (slow handshake iRTT, dup ACK / triple dup ACK, fast/standard retransmission, zero-window, RST), DNS/HTTP/TLS/ICMP warnings, truncated frame checks, and ARP duplicate-IP conflict detection (`--min-severity`, `--grouped`, `--limit`, `-Y`, `--json`).
-  - **Dissectors**: Ethernet/VLAN/Loopback/SLL/SLL2/RAW/`DLT_PKTAP` (macOS XNU process metadata), ARP, IPv4, IPv6, TCP (+options), UDP, ICMP/ICMPv6, DNS/mDNS, TLS ClientHello/ServerHello (SNI/ALPN/version/cipher), HTTP/1.x, QUIC (v1/v2/draft), DHCP, NTP, SSH, and WebSocket (RFC 6455).
-  - **Apple Silicon (M-series) & Native Optimizations**: `sysctlbyname` P-core/E-core/cache-line detection, 16 MiB default `libpcap` ring buffer on M-series (or ≥8 P-cores), coarse-chunked `DispatchQueue.concurrentPerform` batch dissection, `SIMD16<UInt8>` (ARM NEON / x86 SSE) vectorized raw frame search, zero-copy `UnsafeRawBufferPointer` dissection, `.alwaysMapped` + `POSIX_MADV_SEQUENTIAL` PCAP reading, and `Accelerate`/`vDSP` I/O graph aggregation on macOS.
-- **`limen status`**: Overview dashboard of processes, listening ports, network stats, and anomalies (`--watch`, `--json`).
-- **`limen anomalies`**: Stateless instant checks on sample 1 plus multi-sample baseline spike detection (`--samples`, `--watch`, `--json`).
-- **`limen completions <zsh|bash|fish>`**: Outputs shell completion scripts generated by `swift-argument-parser`.
-- **Scripting support**: Deterministic sorted-key `--json` output on every subcommand and non-zero exit codes when targeted kills/closes fail, are denied/blocked, or find no matching target.
+---
 
-### macOS Menu Bar App
-- View running processes sorted by CPU or memory usage
-- Monitor active network connections (TCP/UDP, IPv4/IPv6) and throughput
-- List listening ports and close individual or bulk non-critical ports
-- Built-in safety protection for critical system processes and ports
+## Architecture Overview
 
-### Performance, Concurrency & Safety Architecture
-- **Single-Flight `SocketSnapshotService`**: Coalesces concurrent cold-cache async requests into a single scan with generation-guarded invalidation. Scans sockets directly in-process via Darwin `libproc` (`PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO`, with `lsof -i -n -P +c 0 -F pufcnPtT` fallback) on macOS and `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/[pid]/fd` on Linux.
-- **Zero-Subprocess Interface Stats**: Reads `if_data` directly from `getifaddrs` (`AF_LINK`) on macOS and `/proc/net/dev` + `/sys/class/net` on Linux — eliminating `netstat -ib` entirely.
-- **Thread-Safe & TOCTOU-Protected Process Control**: Uses reentrant `getpwuid_r`, caches static process metadata (`name`, `path`, `command`) by `(pid, startToken)`, verifies `(pid, startTime)` before signaling to guard against recycled PIDs, and verifies process exit after `SIGTERM` (with optional escalation to `SIGKILL` via `--escalate` / `-e`).
-- **Unicode-Aware Formatting**: Locale-independent display-width calculation and truncation (CJK wide glyphs, combining marks, emoji, CSI/OSC escape stripping) for aligned tables and TUIs.
-- **Deadlock-Free `SubprocessRunner`**: Drains stdout before `waitUntilExit()` to avoid >64KB pipe buffer deadlocks.
+```mermaid
+flowchart TD
+    Core["LimenCore (macOS + Linux Swift library)<br/>libproc • NEON SIMD • Accelerate/vDSP • libpcap • SecCode • PF • kqueue"]
+    Core --> App["Limen Desktop (macOS SwiftUI + Menu Bar)<br/>9 Security Tabs • Live Capture • 7-Tool Apple FM Assistant"]
+    Core --> CLI["limen CLI v1.4.0 (macOS + Linux)<br/>TUIs • JSON / Compact Mode • Exit Codes"]
+    CLI --> Skill[".agents/skills/limen<br/>Agent Skill & Reference Playbooks"]
+```
 
-## Building and Installing the CLI
+---
 
-Requires Swift 5.10+ on macOS 13+ or Linux (Ubuntu 24.04+).
+## Key Capabilities
 
+### 1. Native macOS Desktop Workbench (`⌘1`–`⌘9`) & Menu Bar Companion
+A responsive SwiftUI desktop app paired with a lightweight menu bar status popover (live score, RX/TX rates, active alerts):
+
+| Shortcut | Section | Purpose |
+| :---: | :--- | :--- |
+| `⌘1` | **Overview** | Defensive posture score, live throughput sparkline, active alerts, and quick surface audit. |
+| `⌘2` | **Anomalies** | Deduplicated real-time & historical anomalies (`×N` occurrences), inspector, deep links, and persistent **Mute Rule** controls. |
+| `⌘3` | **Network** | Live TCP/UDP connections with concurrent reverse DNS, interface counters/rates, `INTEL HIT`/`BEACONING` pills, **`Block Remote IP (PF)`**, Network Doctor, and ICMP/TCP latency prober. |
+| `⌘4` | **Ports & Processes** | Attack surface table (`LAN` vs `LOCAL`), clickable **Process Ancestry** lineage, `SecCode` trust, Mach-O entitlements, SHA-256 hash, **`Shield on LAN (PF)`**, **`Suspend (SIGSTOP)` / `Resume`**, and inline **NEON IOC Scan**. |
+| `⌘5` | **Wi-Fi Security** | Non-blocking CoreWLAN link telemetry (RSSI, noise, SNR, MCS, channel width), nearby AP scan, and RF channel congestion analysis. |
+| `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
+| `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **7 live read-only tools**, tool-call pills, and human-confirmed containment playbooks — zero telemetry leaves your Mac. |
+| `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
+| `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
+
+### 2. Active Network & Process Containment
+- **Isolated PF Anchor (`com.apple/limen.defense`):** Enforces kernel firewall rules via `/sbin/pfctl -E` without ever modifying `/etc/pf.conf` or Apple's system anchors.
+- **Time-Boxed Rules & Lockdown:** *Block IP/CIDR* (strictly rejects loopback, wildcard, and malformed/injected input), *Shield Port on LAN* (allows `lo0`, drops `! lo0`), in-app auto-expiring durations (`15m`, `1h`, `Until Reboot`; CLI rules persist until `limen defense flush-pf` or reboot), and **Emergency Host Lockdown** (drops all non-loopback traffic except DHCP).
+- **Process Freeze (`SIGSTOP` / `SIGCONT`):** Suspend suspicious non-critical processes in memory for forensic inspection before deciding to resume or terminate.
+- **TOCTOU-Protected Process Termination:** Validates `(pid, startTime)` before signaling, deduplicates port closes by PID, verifies exit, and supports automatic `SIGTERM → SIGKILL` escalation (`-e` / `--escalate`).
+
+### 3. Zeek-Class Passive NIDS & Wireshark-Class Packet Engine
+- **Dissectors (L2–L7):** Ethernet, VLAN, Loopback, SLL/SLL2, RAW, macOS `DLT_PKTAP` (native XNU PID metadata), ARP, IPv4, IPv6, TCP (+options), UDP, ICMP/ICMPv6, DNS/mDNS, TLS ClientHello/ServerHello (SNI, ALPN, version, cipher, **JA3 fingerprint** with GREASE stripping), HTTP/1.x, QUIC (v1/v2/draft), DHCP, NTP, SSH, and WebSocket (RFC 6455).
+- **Passive Threat Detection (`NetworkThreatAnalyzer`):**
+  - Shannon entropy **DNS DGA** and **DNS Tunneling** detection (including `TXT`/`NULL` heuristics).
+  - `Accelerate`/`vDSP`-accelerated **C2 Beaconing** detection (low-jitter callback intervals, `CV < 0.12`).
+  - **Inbound TCP SYN Port-Scan** sweeps, **ARP Spoofing** MAC conflicts, **Cleartext HTTP Authorization**, and **Wi-Fi Evil-Twin / Security Downgrade** pinning.
+- **Analysis Tools:** Wireshark-style display filter DSL (`-Y`), repeatable `tshark`-style field extraction (`-e`, `--header`, `--separator`), stateful TCP/UDP/HTTP stream reassembly with automatic secret header redaction (`follow`), Expert Info (`expert`), and Protocol Hierarchy / Conversations / Endpoints / I/O Graphs (`stats`).
+
+### 4. Host Hardening, Persistence, Threat Intel, `kqueue` FIM & Privacy Guard
+- **Host Hardening:** Evaluates SIP, FileVault, Gatekeeper, Application Firewall, Stealth Mode, Remote Login (SSH), Screen Sharing (VNC), and XProtect on macOS (plus `ptrace_scope`, `kptr_restrict`, SSH, and VNC on Linux).
+- **Extended Persistence Auditor:** Scans `~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`, shell startup profiles (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `/etc/zshrc`, `/etc/zprofile`), `~/.ssh/authorized_keys`, `/etc/hosts`, `/etc/crontab`, and `/etc/sudoers.d`.
+- **Code Signature & Mach-O Entitlements:** Cached `SecCode` / `SecStaticCode` inspection (by PID or on-disk path) flagging unsigned/invalid/ad-hoc binaries and risky entitlements (`disable-library-validation`, `allow-dyld-environment-variables`, `allow-unsigned-executable-memory`, `get-task-allow`, `no-sandbox`).
+- **Offline Threat Intel & NEON Binary Scanner:** Zero-cloud matcher for exact IP, IPv4 CIDR, domain suffixes, SHA-256 hashes (including EICAR), and heuristic JA3 signatures, persisted at `~/Library/Application Support/Limen/custom-iocs.json`. Combines SHA-256 hashing (`CryptoKit` + pure-Swift FIPS 180-4 fallback for Linux) with 50 GB/s ARM64 NEON byte-pattern scanning.
+- **Real-Time `kqueue` FIM:** Watches persistence directories, `~/.ssh`, shell profiles, `/etc/hosts`, and `/etc/sudoers.d` via `DispatchSource.makeFileSystemObjectSource` with 250 ms coalesced SHA-256 diffing (`Created` / `Modified` / `Deleted`) and atomic-rename re-arming.
+- **Hardware Privacy & Unified Log Security:** Native `CoreAudio` microphone, `CoreMediaIO` camera, and external NIC / `utun*` VPN adapter transition alerts; non-blocking `/usr/bin/log show --style ndjson` triage for `sudo`, `sshd`, `authorizationhost`, `amfid`, `syspolicyd`, and `XProtectService` with automatic **Brute Force** burst aggregation (`≥ 3` auth failures).
+
+### 5. On-Device Apple Foundation Models Assistant (`⌘7`)
+Powered locally by Apple's `FoundationModels` framework (`@Generable` `Tool` calling — zero cloud traffic):
+- **`inspect_process`** — PID/name lookup returning ancestry, `SecCode` trust, SHA-256, ports, and external sockets.
+- **`inspect_port`** — Port bindings, `LAN` vs `LOCAL` scope, safety tier, and owning binary trust.
+- **`query_connections`** — Active sockets filtered by process, IP, hostname, or port.
+- **`query_packets`** — Runs live Wireshark `-Y` display filters or Expert Info summaries on the loaded PCAP.
+- **`inspect_host_security`** — Hardening checks, flagged persistence items, and baseline drift.
+- **`inspect_active_defense`** — PF rules, lockdown status, NIDS findings, IOC hits, FIM mutations, mic/camera state, and Unified Log alerts.
+- **`scan_process_iocs`** — Runs the ARM64 NEON IOC scanner and risky-entitlement check on demand.
+- Surfaces human-confirmed **Recommended Actions** (`Block IP`, `Shield Port`, `Suspend`, `Scan IOCs`) right below the reply.
+
+---
+
+## Apple Silicon Performance (M3 Pro Benchmarks)
+
+Measured locally in Release mode (`-O`) on an **Apple M3 Pro** (`arm64`, 6P+6E cores, 128B cache line) via `LIMEN_BENCH=1 swift test -c release --filter AppleSiliconBenchmarkTests`:
+
+| Operation | Latency / Throughput | Key Optimization |
+| :--- | :---: | :--- |
+| Exact byte search (16 MiB) | **0.28–0.32 ms (50–57 GB/s)** | 4× unrolled `SIMD16<UInt8>` unaligned ARM64 NEON loop |
+| Parallel L2–L7 dissection (20k pkts) | **37–43 ms (~460k–537k pkt/s)** | Zero-copy `PacketBytes`, LUT formatters, P-core coarse `concurrentPerform` |
+| Compiled display filter `-Y` (20k pkts) | **17.6 ms (~1.14M pkt/s)** | Pre-compiled AST + pre-lowercased field extraction |
+| Classic PCAP read (20k pkts) | **1.76–2.07 ms (~9.6M–11.4M pkt/s)** | `.alwaysMapped` + `POSIX_MADV_SEQUENTIAL` + unaligned header loads |
+| Buffered PCAP write (20k pkts) | **3.37–3.40 ms** | 64 KiB write buffering |
+| Hex/ASCII dump (64 KiB) | **0.57–0.60 ms** | Single-buffer LUT formatter |
+| Process snapshot (~630 procs, warm) | **~1.06 ms** | Combined `PROC_PIDTASKALLINFO` syscall + static metadata cache |
+| Socket snapshot (Darwin `libproc`) | **~0.97–1.26 ms** | Single-flight `SocketSnapshotService` with TTL coalescing |
+| Interface counters (26 ifaces) | **~0.56 ms** (zero subprocesses) | Direct `getifaddrs` `if_data` (macOS) / `/proc/net/dev` (Linux) |
+
+---
+
+## Building and Installing
+
+### Requirements
+- **CLI & `LimenCore`:** Swift 5.10+ on macOS 13+ or Linux (Ubuntu 24.04+).
+- **macOS Desktop App:** Xcode 26+ on macOS 26.2+ (required for `FoundationModels`).
+
+### Build & Install the CLI
 ```bash
 git clone https://github.com/jmrada14/limen.git
 cd limen
@@ -55,18 +102,31 @@ cd limen
 # Build release binary
 swift build -c release
 
-# Optional: install onto PATH
-cp .build/release/limen /usr/local/bin/limen
+# Symlink onto PATH (recommended)
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/.build/release/limen" ~/.local/bin/limen
+
+# Verify
+limen --version   # 1.4.0
 ```
 
-Run tests:
+### Build the macOS Desktop App
+Open `limen.xcodeproj` in Xcode and run the `limen` scheme, or build in Release from the terminal:
 
 ```bash
-swift test
+xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destination 'platform=macOS' build
 ```
 
-## Shell Completions
+### Tests & Benchmarks
+```bash
+# Run full suite (67 unit & integration tests)
+swift test
 
+# Run Apple Silicon benchmarks (must run in Release mode)
+LIMEN_BENCH=1 swift test -c release --filter AppleSiliconBenchmarkTests
+```
+
+### Shell Completions
 ```bash
 # zsh
 limen completions zsh > ~/.zsh/completions/_limen
@@ -78,104 +138,175 @@ limen completions bash | sudo tee /etc/bash_completion.d/limen > /dev/null
 limen completions fish > ~/.config/fish/completions/limen.fish
 ```
 
-## CLI Examples
+---
 
+## CLI Command Reference
+
+`limen --help` organizes commands into 5 groups:
+
+| Group | Commands |
+| :--- | :--- |
+| **Overview & Agent Discovery** | `status` *(default)*, `anomalies`, `capabilities` *(aliases: `agent-guide`, `schema`)* |
+| **Host & Active Defense** | `security` *(aliases: `sec`, `host`)*, `defense` *(aliases: `def`, `shield`)* |
+| **Network, Wi-Fi & Packet Analysis** | `net`, `wifi`, `pkt` *(aliases: `shark`, `packet`)*, `nm` *(alias: `netmon`)* |
+| **Ports & Process Control** | `ports`, `ps`, `kp` *(alias: `kill-port`)*, `pk` *(alias: `kill-process`)* |
+| **Shell Integration** | `completions <zsh\|bash\|fish>` |
+
+### Common Examples
 ```bash
-# Interactive multi-select port killer (listening ports)
-limen kp
+# Compact posture snapshot (token-efficient JSON)
+LIMEN_JSON_COMPACT=1 limen status --json --top 10
 
-# Include established/bound ports and pre-filter
-limen kp --all -q node
+# Self-describing capability manifest for AI agents
+limen capabilities --json --compact
 
-# Kill specific ports with SIGTERM -> SIGKILL auto-escalation (exits non-zero on failure)
-limen kp 3000 8080 --escalate --yes
+# Find LAN-exposed listening ports & inspect binary trust
+limen ports list --lan-only --json
+limen ports info 5000 --json
 
-# Interactive multi-select process killer (alias: limen ps -i)
-limen pk --sample -q python
+# Inspect a process (ancestry, SecCode trust, risky entitlements, SHA-256)
+limen ps info <pid> --json
 
-# List listening ports sorted by memory as JSON
-limen ports --sort memory --json
+# Consolidated host security audit (hardening, persistence, privacy, drift, logs)
+limen security audit --json
+limen security hardening --json
+limen security persistence --flagged-only --json
+limen security scan --pid <pid> --json
+limen security privacy --json
+limen security fim --duration 10 --json
+limen security logs --last-minutes 15 --json
 
-# Sample live CPU% across top 15 processes
-limen ps --sample --limit 15
+# Baseline save & CI/scheduled drift check (exits 2 on drift)
+limen security baseline save
+limen security baseline check --fail-on-drift --json
 
-# Show process tree
-limen ps --tree
+# NIDS threat hunting, offline IOCs & safe PF dry-runs
+limen defense nids --json
+limen defense nids --pcap capture.pcap --json
+limen defense block-ip 198.51.100.42 --dry-run
+limen defense shield-port 8080 --proto tcp --dry-run
+limen defense lockdown dry-run
+limen defense ioc add --type ip --value 198.51.100.9 --label "C2" --severity critical
+limen defense ioc match 198.51.100.9 --json
+limen defense freeze <pid> -y --json && limen defense resume <pid> --json
 
-# Inspect active connections or interfaces (with live RX/TX rates and error/drop counters)
-limen net connections --state ESTABLISHED
-limen net interfaces --up-only --rates
+# Wireshark-class packet capture, JA3 extraction, expert info & stream reassembly
+limen pkt interfaces --json
+sudo limen pkt capture -i en0 -c 200 -f "tcp port 443" -w out.pcap
+limen pkt read out.pcap -Y "tls.handshake.ja3" -e ip.dst -e tls.handshake.extensions_server_name -e tls.handshake.ja3 --header
+limen pkt expert out.pcap --json
+limen pkt follow out.pcap --stream 0 --format ascii
 
-# Interactive live network monitor (alias: limen net monitor)
-limen nm --probe
-
-# Wi-Fi link status, nearby AP scan, and RF channel congestion analysis
-limen wifi status
-limen wifi scan --band 5
-limen wifi analyze
-
-# End-to-end network diagnostics (route, DNS, gateway/WAN latency, sockets, Wi-Fi)
-limen net analyze --samples 4
-
-# Measure RTT, p95, jitter, and packet loss via ICMP or TCP
-limen net ping 1.1.1.1 --port 443 --count 5
-
-# Watch live system status
-limen status --watch
-
-# Run 5-sample anomaly scan including baseline spike checks
-limen anomalies --samples 5 --interval 1
+# Network, Wi-Fi & interactive TUIs (non-TTY alternatives included)
+limen net analyze --json
+limen net connections --state ESTABLISHED --resolve --json
+limen net interfaces --up-only --rates --json
+limen net ping 1.1.1.1 --port 443 --count 5 --json
+limen wifi scan --band 5 --json
+limen wifi analyze --json
+limen nm --once --json
+limen kp 3000 8080 -e -y --json
+limen pk <pid> -e -y --json
 ```
 
-## Building the macOS Menu Bar App
+---
 
-Open `limen.xcodeproj` in Xcode 15+ and run the `limen` scheme, or build from the command line:
+## AI Agent Skill & Automation Ergonomics
 
-```bash
-xcodebuild -scheme limen -destination 'platform=macOS' build
-```
+Limen ships with a harness-agnostic **Agent Skill** at [`.agents/skills/limen/SKILL.md`](.agents/skills/limen/SKILL.md) plus progressive-disclosure reference guides (`commands-and-json.md`, `packets-and-filters.md`, and `defensive-playbooks.md`), compatible with any agent harness that discovers `.agents/skills/` or `SKILL.md` packages.
+
+- **Workspace discovery:** Automatically loaded when working inside this repository.
+- **Global install across all projects:**
+  ```bash
+  ln -sfn "$(pwd)/.agents/skills/limen" ~/.agents/skills/limen
+  ```
+
+### Agent-Friendly CLI Contract
+- **Deterministic JSON:** `--json` emits sorted-key ISO-8601 JSON on every subcommand; set `LIMEN_JSON_COMPACT=1` (or `--compact` where supported) for single-line output.
+- **Non-TTY Safety:** Mutating commands fail fast with exit code `1` instead of hanging on stdin when `-y` / `--yes` is omitted in non-interactive sessions.
+- **Bounded Streaming:** Always pass `-c <N>` or `--duration <sec>` to `pkt capture`, `--duration <sec>` to `security fim`, and `--once` to `nm`.
+- **Exit Codes:** `0` success • `1` runtime error / missing target / `sudo` required / safety-blocked • `2` baseline drift (`--fail-on-drift`) or validation error • `64` CLI usage error.
+
+### Privileges
+- **Unprivileged:** `status`, `anomalies`, `capabilities`, `security` (all subcommands), `defense nids`/`ioc`/`--dry-run`, `net`, `wifi`, `ports`/`ps` inspection, and offline `pkt read`/`expert`/`stats`/`follow`.
+- **Requires `sudo` (or direct `/dev/bpf*` read):** Live `pkt capture` (in-app desktop prompt includes optional session `admin`-group `/dev/bpf*` read access until reboot), applying live PF rules, and terminating/freezing foreign-owned PIDs.
+
+---
 
 ## Project Structure
 
-```
+```text
 limen/
-├── Package.swift                 # Shared Swift Package (LimenCore + limen CLI + tests)
+├── .agents/skills/limen/          # Harness-agnostic Agent Skill & progressive-disclosure docs
+│   ├── SKILL.md
+│   └── references/
+│       ├── commands-and-json.md
+│       ├── defensive-playbooks.md
+│       └── packets-and-filters.md
+├── Package.swift                  # Shared SwiftPM manifest (LimenCore + limen CLI + tests)
+├── limen.xcodeproj                # Native macOS desktop & menu bar app (Xcode folder sync)
 ├── limen/
-│   ├── Core/                     # Shared cross-platform monitoring library (LimenCore)
-│   │   ├── LimenCore.swift       # Main facade and LimenMonitor (Combine/macOS)
-│   │   ├── ProcessSafety.swift   # Process safety classification
-│   │   ├── PortSafety.swift      # Port safety classification
-│   │   ├── Models/
-│   │   │   ├── Anomaly.swift
-│   │   │   └── DetailedPort.swift
-│   │   ├── Protocols/
-│   │   │   ├── ProcessProviding.swift
-│   │   │   ├── NetworkProviding.swift
-│   │   │   ├── PortProviding.swift
-│   │   │   └── AnomalyProviding.swift
-│   │   ├── Providers/
-│   │   │   ├── ProcessProvider.swift      # libproc (macOS) / /proc (Linux), getpwuid_r, TOCTOU, escalation
-│   │   │   ├── NetworkProvider.swift      # getifaddrs/if_data (macOS) / /proc/net/dev (Linux)
-│   │   │   └── PortProvider.swift         # Single-flight, verified close, PID deduplication
+│   ├── Core/                      # Cross-platform monitoring & defense library (LimenCore)
+│   │   ├── LimenCore.swift
+│   │   ├── ProcessSafety.swift
+│   │   ├── PortSafety.swift
+│   │   ├── Models/                # Anomaly, DetailedPort, NetworkAnalysis, Packet, WiFi
+│   │   ├── Protocols/             # Provider abstractions
+│   │   ├── Providers/             # libproc (macOS) / /proc (Linux), CoreWLAN, getifaddrs
 │   │   └── Services/
 │   │       ├── AnomalyDetectionService.swift
-│   │       ├── SocketSnapshotService.swift # Single-flight macOS libproc + Linux /proc/net + lsof fallback
-│   │       └── SubprocessRunner.swift
-│   ├── Views/                    # macOS SwiftUI menu bar UI
+│   │       ├── CodeSignatureInspector.swift    # SecCode trust, path check, Mach-O entitlements
+│   │       ├── DisplayFilterEngine.swift       # Compiled Wireshark-style -Y engine
+│   │       ├── ExtendedProtocolDissectors.swift # QUIC, DHCP, NTP, SSH, WebSocket
+│   │       ├── FileIntegrityMonitor.swift      # Real-time kqueue FIM + SHA-256 diffing
+│   │       ├── FirewallContainmentService.swift # PF anchor com.apple/limen.defense + SIGSTOP
+│   │       ├── HardwarePrivacyGuard.swift      # CoreAudio mic + CoreMediaIO camera + NICs
+│   │       ├── HostSecurityAuditor.swift       # Hardening, persistence, ancestry, baseline
+│   │       ├── LatencyProber.swift
+│   │       ├── LibpcapBridge.swift
+│   │       ├── NetworkAnalyzer.swift
+│   │       ├── NetworkThreatAnalyzer.swift     # DGA/tunneling, vDSP beaconing, SYN scan, ARP
+│   │       ├── PCAPFileIO.swift                # mmap reader + buffered 64 KiB writer
+│   │       ├── PacketCaptureService.swift
+│   │       ├── PacketDissector.swift           # L2–L7 + JA3 ClientHello fingerprinting
+│   │       ├── PacketExpertAnalyzer.swift
+│   │       ├── PacketParallelEngine.swift      # 4x unrolled NEON SIMD + P-core batching
+│   │       ├── PacketStatisticsEngine.swift    # Accelerate/vDSP I/O graphs & stats
+│   │       ├── SocketSnapshotService.swift     # Single-flight libproc / /proc/net scanner
+│   │       ├── StreamReassembler.swift
+│   │       ├── SubprocessRunner.swift
+│   │       ├── ThreatIntelService.swift        # Offline IOCs + NEON binary scanner
+│   │       ├── UnifiedLogSecurityMonitor.swift # macOS Unified Log NDJSON + brute-force
+│   │       └── WiFiAnalyzer.swift
+│   ├── App/
+│   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
+│   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
+│   │   └── LimenAIAssistant.swift              # Apple FM session + 7 live tools + playbooks
+│   ├── Views/
+│   │   ├── Desktop/                            # Overview, Anomalies, Network, Surface, Wi-Fi,
+│   │   │                                       # Packet Analyzer, AI Assistant, Host Security,
+│   │   │                                       # Active Defense (⌘1–⌘9)
+│   │   └── *.swift                             # Menu bar popover & confirmation sheets
 │   └── limenApp.swift
 ├── Sources/
-│   ├── LimenCLICore/             # Testable CLI commands, ANSI/table/JSON helpers, kp & pk TUIs
-│   └── LimenCLI/Main.swift       # Executable @main entry point (`limen`)
-└── Tests/LimenTests/             # Unit, concurrency, Unicode, and live integration tests
+│   ├── LimenCLICore/
+│   │   ├── Commands/                           # status, anomalies, capabilities, security, defense,
+│   │   │                                       # net, wifi, pkt, nm, ports, ps, kp, pk, completions
+│   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
+│   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
+│   └── LimenCLI/Main.swift
+└── Tests/LimenTests/                           # 67 tests (Active Defense, CLI, Wireshark,
+                                                # Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 
-## Safety Features
+---
 
-- **Critical Process & Port Protection**: Blocks killing `kernel_task`, `launchd`, `systemd`, `WindowServer`, SSH (22), DNS (53), and other critical daemons.
-- **TOCTOU PID-Reuse Guard**: Validates `(pid, startTime)` before sending termination or escalation signals.
-- **Verified Exit & Escalation**: Confirms processes actually exited after `SIGTERM` rather than falsely reporting `CLOSED`; supports optional `SIGKILL` escalation (`--escalate` / `e`).
-- **System Service Warnings**: Requires explicit confirmation before terminating system-level processes or ports.
-- **PID Deduplication**: Closing multiple selected ports owned by the same PID sends a single termination signal and skips redundant lookups.
+## Safety Guarantees
+
+- **Critical Process & Port Protection:** Hard-blocks terminating PID 0/1 and critical OS daemons (`kernel_task`, `launchd`, `systemd`, `WindowServer`, `loginwindow`, `securityd`, `syspolicyd`, etc.); hard-blocks closing critical ports (`:22` SSH, `:53` DNS, `:88` Kerberos, `:123` NTP, `:631` CUPS); confirmation-gates system processes (`Finder`, `Dock`) on kill while hard-blocking `SIGSTOP` freeze on itself (`getpid()`), `Finder`, `Dock`, and all critical/system processes so the desktop cannot deadlock.
+- **PF Ruleset Isolation & Input Validation:** All containment rules live inside `com.apple/limen.defense`; loopback and wildcard IP targets are rejected, and non-IP/metacharacter input cannot reach `pfctl`.
+- **TOCTOU PID-Reuse Guard & Verified Exit:** Confirms `(pid, startTime)` before signaling and verifies exit after `SIGTERM` with optional `SIGKILL` escalation.
+- **Privacy by Default:** Offline Threat Intel, local `FoundationModels` AI inference, and automatic redaction of sensitive HTTP headers in reassembled streams.
 
 ## License
 
