@@ -7,6 +7,9 @@
 //
 
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -950,9 +953,30 @@ public enum PacketDissector {
         guard cursor <= hsEnd else { return nil }
 
         var chosenCipher: String?
+        var ja3ClientVer: UInt16 = 0
+        var ja3Ciphers: [UInt16] = []
+        var ja3Extensions: [UInt16] = []
+        var ja3Curves: [UInt16] = []
+        var ja3PointFormats: [UInt8] = []
+
+        @inline(__always)
+        func isGREASE(_ v: UInt16) -> Bool {
+            (v & 0x0F0F) == 0x0A0A
+        }
+
         if hsType == 1 {
+            ja3ClientVer = bytes.readUInt16BE(at: hsOffset + 4) ?? 0
             guard cursor + 2 <= hsEnd else { return nil }
             let csLen = Int(bytes.readUInt16BE(at: cursor) ?? 0)
+            let csStart = cursor + 2
+            let csEnd = min(hsEnd, csStart + csLen)
+            var p = csStart
+            while p + 1 < csEnd {
+                if let suite = bytes.readUInt16BE(at: p), !isGREASE(suite) {
+                    ja3Ciphers.append(suite)
+                }
+                p += 2
+            }
             cursor += 2 + csLen
             guard cursor + 1 <= hsEnd else { return nil }
             let compLen = Int(bytes[cursor])
@@ -982,6 +1006,10 @@ public enum PacketDissector {
                 let dataEnd = min(extEnd, dataStart + extLen)
                 if dataEnd - dataStart < extLen { break }
 
+                if hsType == 1 && !isGREASE(extType) {
+                    ja3Extensions.append(extType)
+                }
+
                 switch extType {
                 case 0x0000:
                     if extLen >= 5,
@@ -993,6 +1021,28 @@ public enum PacketDissector {
                         let name = bytes.asciiString((dataStart + 5)..<(dataStart + 5 + nameLen))
                         sni = name
                         fields.append(ProtocolField(key: "tls.handshake.extensions_server_name", label: "Server Name (SNI)", value: name, span: ByteSpan(offset: dataStart + 5, length: nameLen)))
+                    }
+                case 0x000A: // supported_groups (elliptic curves)
+                    if hsType == 1, extLen >= 2,
+                       let listLen = bytes.readUInt16BE(at: dataStart).map(Int.init),
+                       dataStart + 2 + listLen <= dataEnd {
+                        var p = dataStart + 2
+                        let pEnd = dataStart + 2 + listLen
+                        while p + 1 < pEnd {
+                            if let group = bytes.readUInt16BE(at: p), !isGREASE(group) {
+                                ja3Curves.append(group)
+                            }
+                            p += 2
+                        }
+                    }
+                case 0x000B: // ec_point_formats
+                    if hsType == 1, extLen >= 1 {
+                        let listLen = Int(bytes[dataStart])
+                        let pStart = dataStart + 1
+                        let pEnd = min(dataEnd, pStart + listLen)
+                        for p in pStart..<pEnd {
+                            ja3PointFormats.append(bytes[p])
+                        }
                     }
                 case 0x0010:
                     if extLen >= 2,
@@ -1039,6 +1089,19 @@ public enum PacketDissector {
             }
         }
 
+        if hsType == 1 {
+            let ja3Full = [
+                String(ja3ClientVer),
+                ja3Ciphers.map(String.init).joined(separator: "-"),
+                ja3Extensions.map(String.init).joined(separator: "-"),
+                ja3Curves.map(String.init).joined(separator: "-"),
+                ja3PointFormats.map(String.init).joined(separator: "-"),
+            ].joined(separator: ",")
+            let ja3Hash = md5Hex(Data(ja3Full.utf8))
+            fields.append(ProtocolField(key: "tls.handshake.ja3", label: "JA3 Fingerprint", value: ja3Hash))
+            fields.append(ProtocolField(key: "tls.handshake.ja3_full", label: "JA3 Full String", value: ja3Full))
+        }
+
         let verLabel = negotiatedVersion ?? recVersionStr
         var summaryParts = ["\(verLabel) \(hsName)"]
         if let sni { summaryParts.append("SNI=\(sni)") }
@@ -1055,6 +1118,78 @@ public enum PacketDissector {
     }
 
     // MARK: - HTTP/1.x (with sensitive header redaction)
+
+    private static func md5Hex(_ data: Data) -> String {
+        #if canImport(CryptoKit)
+        let digest = Insecure.MD5.hash(data: data)
+        let lut: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(32)
+        for byte in digest {
+            out.append(lut[Int(byte >> 4)])
+            out.append(lut[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+        #else
+        // RFC 1321 MD5 pure-Swift fallback for Linux compatibility
+        let s: [UInt32] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ]
+        let k: [UInt32] = (0..<64).map { i in
+            UInt32(floor(abs(sin(Double(i + 1))) * 4294967296.0))
+        }
+        var msg = [UInt8](data)
+        let origBitLen = UInt64(msg.count) &* 8
+        msg.append(0x80)
+        while (msg.count % 64) != 56 { msg.append(0) }
+        for shift in stride(from: 0, through: 56, by: 8) {
+            msg.append(UInt8((origBitLen >> UInt64(shift)) & 0xFF))
+        }
+        var a0: UInt32 = 0x67452301
+        var b0: UInt32 = 0xefcdab89
+        var c0: UInt32 = 0x98badcfe
+        var d0: UInt32 = 0x10325476
+        var offset = 0
+        while offset < msg.count {
+            var m = [UInt32](repeating: 0, count: 16)
+            for j in 0..<16 {
+                let idx = offset + j * 4
+                m[j] = UInt32(msg[idx])
+                    | (UInt32(msg[idx + 1]) << 8)
+                    | (UInt32(msg[idx + 2]) << 16)
+                    | (UInt32(msg[idx + 3]) << 24)
+            }
+            var a = a0, b = b0, c = c0, d = d0
+            for i in 0..<64 {
+                let f: UInt32
+                let g: Int
+                if i < 16 { f = (b & c) | ((~b) & d); g = i }
+                else if i < 32 { f = (d & b) | ((~d) & c); g = (5 * i + 1) % 16 }
+                else if i < 48 { f = b ^ c ^ d; g = (3 * i + 5) % 16 }
+                else { f = c ^ (b | (~d)); g = (7 * i) % 16 }
+                let sum = f &+ a &+ k[i] &+ m[g]
+                let rot = (sum << s[i]) | (sum >> (32 - s[i]))
+                a = d; d = c; c = b; b = b &+ rot
+            }
+            a0 &+= a; b0 &+= b; c0 &+= c; d0 &+= d
+            offset += 64
+        }
+        let lut: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(32)
+        for word in [a0, b0, c0, d0] {
+            for shift in [0, 8, 16, 24] {
+                let byte = Int((word >> shift) & 0xFF)
+                out.append(lut[byte >> 4])
+                out.append(lut[byte & 0x0F])
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+        #endif
+    }
 
     private static func dissectHTTP(_ bytes: PacketBytes, offset: Int, end: Int) -> (layer: ProtocolLayer, summary: String, isWebSocketUpgrade: Bool)? {
         let len = end - offset

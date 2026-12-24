@@ -240,30 +240,45 @@ public enum PCAPFileReader {
 
     // MARK: - Classic PCAP
 
+    /// Parses a 24-byte classic PCAP global header (supporting LE/BE microsecond/nanosecond magics).
+    public static func parseClassicPCAPGlobalHeader(_ header: Data) -> (littleEndian: Bool, isNanosecond: Bool, linkType: Int32)? {
+        guard header.count >= 24 else { return nil }
+        let b0 = header[header.startIndex]
+        let b1 = header[header.startIndex + 1]
+        let b2 = header[header.startIndex + 2]
+        let b3 = header[header.startIndex + 3]
+
+        let littleEndian: Bool
+        let isNanosecond: Bool
+        if b0 == 0xd4 && b1 == 0xc3 && b2 == 0xb2 && b3 == 0xa1 {
+            littleEndian = true; isNanosecond = false
+        } else if b0 == 0xa1 && b1 == 0xb2 && b2 == 0xc3 && b3 == 0xd4 {
+            littleEndian = false; isNanosecond = false
+        } else if b0 == 0x4d && b1 == 0x3c && b2 == 0xb2 && b3 == 0xa1 {
+            littleEndian = true; isNanosecond = true
+        } else if b0 == 0xa1 && b1 == 0xb2 && b2 == 0x3c && b3 == 0x4d {
+            littleEndian = false; isNanosecond = true
+        } else {
+            return nil
+        }
+
+        guard let networkRaw = header.readUInt32(at: 20, littleEndian: littleEndian) else {
+            return nil
+        }
+        return (littleEndian: littleEndian, isNanosecond: isNanosecond, linkType: Int32(bitPattern: networkRaw))
+    }
+
     private static func readClassicPCAP(data: Data) throws -> (linkType: Int32, packets: [RawCapturedPacket]) {
         guard data.count >= 24, let rawMagic = data.readUInt32(at: 0, littleEndian: false) else {
             throw PacketCaptureError.invalidCaptureFile("Truncated PCAP global header.")
         }
 
-        let littleEndian: Bool
-        let isNanosecond: Bool
-        switch rawMagic {
-        case 0xa1b2_c3d4:
-            littleEndian = false; isNanosecond = false
-        case 0xd4c3_b2a1:
-            littleEndian = true; isNanosecond = false
-        case 0xa1b2_3c4d:
-            littleEndian = false; isNanosecond = true
-        case 0x4d3c_b2a1:
-            littleEndian = true; isNanosecond = true
-        default:
+        guard let header = parseClassicPCAPGlobalHeader(data) else {
             throw PacketCaptureError.invalidCaptureFile("Unrecognized magic number 0x\(String(rawMagic, radix: 16)).")
         }
-
-        guard let networkRaw = data.readUInt32(at: 20, littleEndian: littleEndian) else {
-            throw PacketCaptureError.invalidCaptureFile("Truncated PCAP link-type field.")
-        }
-        let linkType = Int32(bitPattern: networkRaw)
+        let littleEndian = header.littleEndian
+        let isNanosecond = header.isNanosecond
+        let linkType = header.linkType
 
         var packets: [RawCapturedPacket] = []
         packets.reserveCapacity(max(64, (data.count - 24) / 128))

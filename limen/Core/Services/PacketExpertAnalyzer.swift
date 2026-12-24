@@ -144,6 +144,8 @@ public enum PacketExpertAnalyzer {
         var handshakeRTTs: [Double] = []
         var pendingDNS: [String: PendingDNS] = [:]
         var arpClaims: [String: String] = [:]
+        var synPortsBySource: [String: Set<UInt16>] = [:]
+        var emittedScanSources = Set<String>()
 
         var retransCount = 0
         var dupAckCount = 0
@@ -229,6 +231,16 @@ public enum PacketExpertAnalyzer {
                 handshakes[flowKey] = hs
 
                 // Zero Window & RST
+                if isSYN && !isACK {
+                    var portSet = synPortsBySource[pkt.source] ?? []
+                    portSet.insert(dp)
+                    synPortsBySource[pkt.source] = portSet
+                    if portSet.count >= 6 && emittedScanSources.insert(pkt.source).inserted {
+                        emit(pkt, severity: .error, group: .security, proto: "TCP",
+                             title: "Potential TCP SYN Port Scan",
+                             detail: "Source \(pkt.source) probed \(portSet.count)+ distinct destination ports.")
+                    }
+                }
                 if isRST {
                     rstCount += 1
                     emit(pkt, severity: .warn, group: .sequence, proto: "TCP",
@@ -328,6 +340,12 @@ public enum PacketExpertAnalyzer {
                         queryName: qName,
                         endpoints: "\(pkt.source) → \(pkt.destination)"
                     )
+                    let qType = dns.fields.first(where: { $0.key == "dns.qry.type" })?.value
+                    if let threat = NetworkThreatAnalyzer.analyzeDomain(qName, recordType: qType, detectedAt: pkt.timestamp) {
+                        emit(pkt, severity: .warn, group: .security, proto: "DNS",
+                             title: threat.title,
+                             detail: threat.detail)
+                    }
                 }
             }
 

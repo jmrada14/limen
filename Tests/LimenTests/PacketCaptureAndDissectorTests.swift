@@ -235,4 +235,37 @@ final class PacketCaptureAndDissectorTests: XCTestCase {
         XCTAssertTrue(lines[0].hasPrefix("0000  48 65 6c 6c 6f 2c 20 57  69 72 65 73 68 61 72 6b   Hello, Wireshark"))
         XCTAssertTrue(lines[1].hasPrefix("0010  21"))
     }
+
+    func testParseClassicPCAPGlobalHeaderVariants() {
+        func makeHeader(magic: [UInt8], linkType: UInt32, littleEndian: Bool) -> Data {
+            var bytes = magic + [UInt8](repeating: 0, count: 16)
+            var lt = littleEndian ? linkType.littleEndian : linkType.bigEndian
+            withUnsafeBytes(of: &lt) { bytes.append(contentsOf: $0) }
+            return Data(bytes)
+        }
+
+        let leMicro = PCAPFileReader.parseClassicPCAPGlobalHeader(makeHeader(magic: [0xd4, 0xc3, 0xb2, 0xa1], linkType: 1, littleEndian: true))
+        XCTAssertEqual(leMicro?.littleEndian, true)
+        XCTAssertEqual(leMicro?.isNanosecond, false)
+        XCTAssertEqual(leMicro?.linkType, 1)
+
+        let beMicro = PCAPFileReader.parseClassicPCAPGlobalHeader(makeHeader(magic: [0xa1, 0xb2, 0xc3, 0xd4], linkType: 101, littleEndian: false))
+        XCTAssertEqual(beMicro?.littleEndian, false)
+        XCTAssertEqual(beMicro?.isNanosecond, false)
+        XCTAssertEqual(beMicro?.linkType, 101)
+
+        let leNano = PCAPFileReader.parseClassicPCAPGlobalHeader(makeHeader(magic: [0x4d, 0x3c, 0xb2, 0xa1], linkType: 149, littleEndian: true))
+        XCTAssertEqual(leNano?.littleEndian, true)
+        XCTAssertEqual(leNano?.isNanosecond, true)
+        XCTAssertEqual(leNano?.linkType, 149)
+
+        let beNano = PCAPFileReader.parseClassicPCAPGlobalHeader(makeHeader(magic: [0xa1, 0xb2, 0x3c, 0x4d], linkType: 0, littleEndian: false))
+        XCTAssertEqual(beNano?.littleEndian, false)
+        XCTAssertEqual(beNano?.isNanosecond, true)
+        XCTAssertEqual(beNano?.linkType, 0)
+
+        // Truncated and invalid headers must return nil.
+        XCTAssertNil(PCAPFileReader.parseClassicPCAPGlobalHeader(Data([0xd4, 0xc3, 0xb2, 0xa1])))
+        XCTAssertNil(PCAPFileReader.parseClassicPCAPGlobalHeader(makeHeader(magic: [0xde, 0xad, 0xbe, 0xef], linkType: 1, littleEndian: true)))
+    }
 }

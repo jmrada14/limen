@@ -27,6 +27,10 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("CoreWLAN", .when(platforms: [.macOS])),
                 .linkedFramework("Accelerate", .when(platforms: [.macOS])),
+                .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
+                .linkedFramework("CoreMediaIO", .when(platforms: [.macOS])),
+                .linkedFramework("CoreServices", .when(platforms: [.macOS])),
+                .linkedFramework("Security", .when(platforms: [.macOS])),
             ]
         ),
         .target(
