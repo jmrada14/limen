@@ -17,6 +17,10 @@ struct SurfaceControlView: View {
     @State private var selectedPortID: String?
     @State private var selectedProcID: Int32?
     @State private var inspectedTrust: BinaryTrustInfo?
+    @State private var inspectedSHA256: String?
+    @State private var inspectedPortTrust: BinaryTrustInfo?
+    @State private var inspectedScanReport: BinaryIOCScanReport?
+    @State private var isScanningSelected = false
     @State private var feedback: String?
     @State private var pendingConfirmTitle: String?
     @State private var pendingConfirmMessage: String?
@@ -251,6 +255,9 @@ struct SurfaceControlView: View {
                         }
                     }
                     StatusPill(text: dp.safetyLevel.label, color: dp.safetyLevel.swiftUIColor)
+                    if let trust = inspectedPortTrust, trust.status != .unknown {
+                        StatusPill(text: trust.status.rawValue, color: trust.status.swiftUIColor)
+                    }
                     Spacer()
                 }
 
@@ -281,6 +288,20 @@ struct SurfaceControlView: View {
 
                 Divider()
 
+                if dp.state == .listening {
+                    Menu {
+                        ForEach(FirewallRuleDuration.allCases, id: \.self) { dur in
+                            Button("Shield on LAN for \(dur.rawValue)") {
+                                store.requestShieldPort(dp.number, proto: dp.proto.rawValue, duration: dur, reason: "Shielded from Ports inspector")
+                                feedback = "Prepared LAN shield on :\(dp.number)/\(dp.proto.rawValue)."
+                            }
+                        }
+                    } label: {
+                        Label("Shield on LAN (PF)", systemImage: "flame.fill")
+                    }
+                    .controlSize(.small)
+                }
+
                 if dp.safetyLevel == .critical {
                     Label("Critical system port — closing is locked for safety.", systemImage: "lock.fill")
                         .font(.caption)
@@ -303,6 +324,17 @@ struct SurfaceControlView: View {
                 }
             }
             .padding(16)
+        }
+        .task(id: dp.id) {
+            inspectedPortTrust = nil
+            guard let pid = dp.pid, pid > 0 else { return }
+            let startTime = dp.process?.startTime
+            let info = await Task.detached(priority: .utility) {
+                CodeSignatureInspector.inspect(pid: pid, startTime: startTime)
+            }.value
+            if !Task.isCancelled {
+                inspectedPortTrust = info
+            }
         }
     }
 
@@ -361,6 +393,7 @@ struct SurfaceControlView: View {
     @ViewBuilder
     private func processInspector(_ proc: Process) -> some View {
         let safety = ProcessSafety.classify(name: proc.name, pid: proc.id, userId: proc.userId)
+        let ancestry = HostSecurityAuditor.processAncestry(for: proc.id, in: store.processes)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -385,6 +418,45 @@ struct SurfaceControlView: View {
                 .font(.caption)
 
                 Divider()
+
+                if !ancestry.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Process Ancestry")
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.secondary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(Array(ancestry.enumerated()), id: \.element.id) { idx, node in
+                                    if idx > 0 {
+                                        Text("→")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Button {
+                                        if !filteredProcesses.contains(where: { $0.id == node.pid }) {
+                                            showAllProcesses = true
+                                        }
+                                        selectedProcID = node.pid
+                                    } label: {
+                                        Text(verbatim: "\(node.name) (\(node.pid))")
+                                            .font(.system(size: 10, weight: node.pid == proc.id ? .bold : .regular, design: .monospaced))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .fill(node.pid == proc.id ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.06))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Code Signature & Trust")
@@ -420,8 +492,49 @@ struct SurfaceControlView: View {
                                         .textSelection(.enabled)
                                 }
                             }
+                            if let sha = inspectedSHA256 {
+                                GridRow {
+                                    Text("SHA-256").foregroundStyle(.secondary)
+                                    HStack(spacing: 6) {
+                                        Text(sha.prefix(16) + "…")
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .textSelection(.enabled)
+                                            .help(sha)
+                                        Button("Copy") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(sha, forType: .string)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                    }
+                                }
+                            }
                         }
                         .font(.caption)
+
+                        if !trust.riskyEntitlements.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(trust.riskyEntitlements, id: \.self) { risk in
+                                    StatusPill(text: risk, color: .orange)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+
+                        if !trust.entitlements.isEmpty {
+                            DisclosureGroup("Entitlements (\(trust.entitlements.count))") {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(trust.entitlements.keys.sorted(), id: \.self) { key in
+                                        Text(verbatim: "\(key) = \(trust.entitlements[key] ?? "")")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .padding(.top, 4)
+                            }
+                            .font(.caption2)
+                        }
                     } else {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
@@ -434,11 +547,61 @@ struct SurfaceControlView: View {
 
                 Divider()
 
+                let isSuspended = store.suspendedProcesses.contains(where: { $0.pid == proc.id })
+                if let scan = inspectedScanReport, scan.pid == proc.id {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            StatusPill(text: "IOC RISK \(scan.riskScore)/100", color: scan.riskScore >= 50 ? .red : (scan.riskScore >= 25 ? .orange : .green))
+                            Text(String(format: "%.2f ms", scan.scanDurationMs))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !scan.matchedSignatures.isEmpty {
+                            Text("Matched: \(scan.matchedSignatures.joined(separator: ", "))")
+                                .font(.caption2)
+                        } else {
+                            Text("No suspicious NEON signatures found.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                }
+
                 if safety == .critical {
-                    Label("Critical system process — termination blocked.", systemImage: "lock.fill")
+                    Label("Critical system process — termination locked.", systemImage: "lock.fill")
                         .font(.caption)
                         .foregroundStyle(.red)
                 } else {
+                    HStack(spacing: 8) {
+                        Button {
+                            if isSuspended {
+                                feedback = store.resumeProcess(pid: proc.id)
+                            } else {
+                                feedback = store.suspendProcess(pid: proc.id)
+                            }
+                        } label: {
+                            Label(isSuspended ? "Resume" : "Suspend", systemImage: isSuspended ? "play.circle" : "pause.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            isScanningSelected = true
+                            Task {
+                                inspectedScanReport = await store.scanProcessBinary(pid: proc.id)
+                                isScanningSelected = false
+                            }
+                        } label: {
+                            Label(isScanningSelected ? "Scanning…" : "Scan IOCs", systemImage: "doc.viewfinder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isScanningSelected || proc.path == nil)
+                    }
+
                     HStack(spacing: 8) {
                         Button(role: .destructive) {
                             pendingConfirmTitle = "Terminate \(proc.name)?"
@@ -471,13 +634,19 @@ struct SurfaceControlView: View {
         }
         .task(id: proc.id) {
             inspectedTrust = nil
+            inspectedSHA256 = nil
+            inspectedScanReport = nil
             let pid = proc.id
             let startTime = proc.startTime
-            let info = await Task.detached(priority: .utility) {
-                CodeSignatureInspector.inspect(pid: pid, startTime: startTime)
+            let execPath = proc.path
+            let (info, digest) = await Task.detached(priority: .utility) {
+                let trust = CodeSignatureInspector.inspect(pid: pid, startTime: startTime)
+                let sha = execPath.flatMap { HostSecurityAuditor.sha256Hex(forFileAtPath: $0) }
+                return (trust, sha)
             }.value
             if !Task.isCancelled {
                 inspectedTrust = info
+                inspectedSHA256 = digest
             }
         }
     }

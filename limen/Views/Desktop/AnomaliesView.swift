@@ -61,6 +61,23 @@ struct AnomaliesView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
 
+                if !store.mutedAnomalyRules.isEmpty {
+                    Menu("Muted (\(store.mutedAnomalyRules.count))") {
+                        ForEach(Array(store.mutedAnomalyRules).sorted(), id: \.self) { ruleKey in
+                            Button("Unmute: \(ruleKey)") {
+                                store.unmuteAnomalyRule(ruleKey)
+                                actionFeedback = "Unmuted rule \(ruleKey)"
+                            }
+                        }
+                        Divider()
+                        Button("Unmute All") {
+                            store.clearMutedAnomalyRules()
+                            actionFeedback = "Cleared all muted anomaly rules."
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
                 if !store.anomalyHistory.isEmpty {
                     Button("Clear History") {
                         store.clearAnomalyHistory()
@@ -108,6 +125,14 @@ struct AnomaliesView: View {
                                             .font(.subheadline)
                                             .fontWeight(.medium)
                                         Spacer()
+                                        if anomaly.occurrenceCount > 1 {
+                                            Text(verbatim: "×\(anomaly.occurrenceCount)")
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.15), in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Text(anomaly.timestamp.formatted(date: .omitted, time: .standard))
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
@@ -183,8 +208,16 @@ struct AnomaliesView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
                     GridRow {
-                        Text("Detected").foregroundStyle(.secondary)
+                        Text("First Seen").foregroundStyle(.secondary)
+                        Text(anomaly.firstSeen.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
+                    }
+                    GridRow {
+                        Text("Last Seen").foregroundStyle(.secondary)
                         Text(anomaly.timestamp.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
+                    }
+                    GridRow {
+                        Text("Occurrences").foregroundStyle(.secondary)
+                        Text(verbatim: "\(anomaly.occurrenceCount)").font(.system(.body, design: .monospaced))
                     }
                     GridRow {
                         Text("Type").foregroundStyle(.secondary)
@@ -269,6 +302,19 @@ struct AnomaliesView: View {
                             .controlSize(.small)
                         }
                     }
+                }
+
+                Divider()
+                HStack(spacing: 8) {
+                    Button {
+                        let key = anomaly.ruleMuteKey
+                        store.muteAnomaly(anomaly)
+                        actionFeedback = "Muted rule \(key)"
+                    } label: {
+                        Label("Mute Rule", systemImage: "bell.slash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
             .padding(18)

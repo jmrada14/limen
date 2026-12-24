@@ -10,6 +10,9 @@
 import Combine
 import Foundation
 import SwiftUI
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
 
 enum DesktopSection: String, CaseIterable, Identifiable {
     case overview = "Overview"
@@ -17,6 +20,8 @@ enum DesktopSection: String, CaseIterable, Identifiable {
     case network = "Network"
     case surface = "Ports & Processes"
     case wifi = "Wi-Fi Security"
+    case hostSecurity = "Host Security"
+    case activeDefense = "Active Defense"
     case packets = "Packet Analyzer"
     case assistant = "AI Assistant"
 
@@ -29,10 +34,36 @@ enum DesktopSection: String, CaseIterable, Identifiable {
         case .network: return "waveform.path.ecg"
         case .surface: return "lock.shield"
         case .wifi: return "wifi"
+        case .hostSecurity: return "checkmark.shield"
+        case .activeDefense: return "shield.checkered"
         case .packets: return "magnifyingglass.circle"
         case .assistant: return "sparkles"
         }
     }
+}
+
+enum SecurityTimelineSource: String, Codable, CaseIterable, Equatable, Sendable {
+    case anomaly = "Anomaly"
+    case firewall = "Firewall"
+    case containment = "Containment"
+    case nids = "NIDS"
+    case threatIntel = "Threat Intel"
+    case fim = "FIM"
+    case privacy = "Privacy"
+    case unifiedLog = "Unified Log"
+    case baseline = "Baseline"
+}
+
+struct SecurityTimelineEvent: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let timestamp: Date
+    let source: SecurityTimelineSource
+    let severity: AnomalySeverity
+    let title: String
+    let detail: String
+    let relatedPid: Int32?
+    let relatedPort: UInt16?
+    let relatedAddress: String?
 }
 
 struct TrafficSample: Identifiable {
@@ -60,7 +91,7 @@ struct DesktopConnectionRow: Identifiable, Hashable, Sendable {
 extension Anomaly {
     /// Stable identity across periodic refreshes (since `Anomaly.id` is a per-scan UUID).
     var stableKey: String {
-        "\(type.rawValue)|\(relatedPid ?? -1)|\(relatedPort ?? 0)|\(relatedAddress ?? "")|\(title)"
+        deduplicationKey
     }
 }
 
@@ -75,6 +106,11 @@ private struct TelemetryBatch: Sendable {
     let networkStats: NetworkStats
     let activeAnomalies: [Anomaly]
     let anomalyHistory: [Anomaly]
+    let baselineDrifts: [BaselineDriftItem]
+    let networkThreats: [NetworkThreatFinding]
+    let threatIntelHits: [ThreatIntelHit]
+    let privacyState: HardwarePrivacyState
+    let privacyAlerts: [HardwarePrivacyAlert]
     let timestamp: Date
 }
 
@@ -87,6 +123,30 @@ private struct SecurityReportExport: Encodable {
     let listeningPorts: [DetailedPort]
     let networkReport: NetworkAnalysisReport?
     let wifiReport: WiFiAnalysisReport?
+    let hardeningReport: HostHardeningReport?
+    let flaggedPersistence: [PersistenceItem]
+    let baselineDrifts: [BaselineDriftItem]
+}
+
+private struct ForensicBundleExport: Encodable {
+    let exportedAt: Date
+    let hardwareProfile: HardwareAccelerationProfile
+    let defensiveScore: Int
+    let lockdownEnabled: Bool
+    let firewallRules: [FirewallBlockRule]
+    let suspendedProcesses: [SuspendedProcessEntry]
+    let timelineEvents: [SecurityTimelineEvent]
+    let activeAnomalies: [Anomaly]
+    let networkThreats: [NetworkThreatFinding]
+    let threatIntelHits: [ThreatIntelHit]
+    let fimEvents: [FIMEvent]
+    let privacyState: HardwarePrivacyState?
+    let privacyAlerts: [HardwarePrivacyAlert]
+    let securityLogEvents: [SecurityLogEvent]
+    let hardeningReport: HostHardeningReport?
+    let flaggedPersistence: [PersistenceItem]
+    let baselineDrifts: [BaselineDriftItem]
+    let externalConnections: [NetworkConnection]
 }
 
 extension DetailedPort {
@@ -141,6 +201,7 @@ final class LimenDesktopStore: ObservableObject {
     @Published var activeAnomalies: [Anomaly] = []
     @Published var anomalyHistory: [Anomaly] = []
     @Published var baselineSamples: Int = 0
+    @Published var mutedAnomalyRules: Set<String> = []
 
     // Network Diagnostics & Probing
     @Published var networkReport: NetworkAnalysisReport?
@@ -153,6 +214,52 @@ final class LimenDesktopStore: ObservableObject {
     @Published var wifiReport: WiFiAnalysisReport?
     @Published var isScanningWiFi = false
 
+    // Host Security, Persistence & Baseline Drift
+    @Published var hardeningReport: HostHardeningReport?
+    @Published var persistenceItems: [PersistenceItem] = []
+    @Published var isAuditingHostSecurity = false
+    @Published var knownGoodBaseline: KnownGoodBaseline?
+    @Published var baselineDrifts: [BaselineDriftItem] = []
+    @Published var notificationsEnabled: Bool = false
+
+    // Active Defense: PF Containment, Process Freeze, NIDS, Threat Intel, FIM, Privacy, Logs & Timeline
+    @Published var firewallRules: [FirewallBlockRule] = []
+    @Published var isLockdownEnabled: Bool = false
+    @Published var suspendedProcesses: [SuspendedProcessEntry] = []
+    @Published var showFirewallPasswordSheet: Bool = false
+    @Published var firewallAuthError: String?
+    @Published var isApplyingFirewall: Bool = false
+    @Published var pendingFirewallDescription: String = ""
+
+    @Published var networkThreats: [NetworkThreatFinding] = []
+    @Published var threatIntelHits: [ThreatIntelHit] = []
+    @Published var customIOCs: [IOCEntry] = []
+    @Published var lastBinaryScanReport: BinaryIOCScanReport?
+    @Published var isScanningBinary: Bool = false
+
+    @Published var isFIMActive: Bool = false
+    @Published var fimEvents: [FIMEvent] = []
+    @Published var privacyState: HardwarePrivacyState?
+    @Published var privacyAlerts: [HardwarePrivacyAlert] = []
+
+    @Published var securityLogEvents: [SecurityLogEvent] = []
+    @Published var isQueryingLogs: Bool = false
+    @Published var timelineEvents: [SecurityTimelineEvent] = []
+
+    private var pendingFirewallRules: [FirewallBlockRule]?
+    private var pendingLockdownState: Bool?
+    private var pendingFirewallSuccessMessage: String?
+
+    private let beaconingTracker = BeaconingTracker()
+    private let spoofingTracker = SpoofingAndScanTracker()
+    private let privacyTracker = HardwarePrivacyTracker()
+    private let fimMonitor = FileIntegrityMonitor()
+    private var refreshTickCounter = 0
+
+    private static let mutedRulesDefaultsKey = "limen.anomaly.mutedRules"
+    private static let notificationsDefaultsKey = "limen.security.notificationsEnabled"
+    private var notifiedEventIDs: Set<String> = []
+
     let hardwareProfile: HardwareAccelerationProfile = PacketParallelEngine.hardwareProfile
     private let core = LimenCore.shared
     private var monitorTask: Task<Void, Never>?
@@ -160,6 +267,25 @@ final class LimenDesktopStore: ObservableObject {
     private var sampleSeq = 0
     private var prevByteTotals: (timestamp: Date, bytesIn: UInt64, bytesOut: UInt64)?
     private var prevInterfaceCounters: [String: (timestamp: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
+
+    init() {
+        let savedMuted = Set(UserDefaults.standard.stringArray(forKey: Self.mutedRulesDefaultsKey) ?? [])
+        self.mutedAnomalyRules = savedMuted
+        self.core.anomalyDetection.setMutedRules(savedMuted)
+        self.notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsDefaultsKey)
+        self.knownGoodBaseline = Self.loadBaselineFromDisk()
+        self.customIOCs = ThreatIntelService.shared.loadCustomIOCs()
+    }
+
+    var activeDefenseBadgeCount: Int {
+        networkThreats.count + threatIntelHits.count + (isLockdownEnabled ? 1 : 0) + fimEvents.count
+    }
+
+    var hostSecurityWarningCount: Int {
+        let failCount = hardeningReport?.failingCount ?? 0
+        let highRiskPersistence = persistenceItems.filter { $0.riskLevel == .highRisk }.count
+        return failCount + highRiskPersistence + baselineDrifts.count
+    }
 
     var defensiveScore: Int {
         var score = 100
@@ -180,6 +306,13 @@ final class LimenDesktopStore: ObservableObject {
         if let wifi = wifiReport, wifi.healthScore < 70 {
             score -= (70 - wifi.healthScore) / 3
         }
+        if let hardening = hardeningReport {
+            score -= min(24, hardening.failingCount * 8)
+        }
+        let highRiskPersist = persistenceItems.filter { $0.riskLevel == .highRisk }.count
+        if highRiskPersist > 0 {
+            score -= min(20, highRiskPersist * 10)
+        }
         return max(0, min(100, score))
     }
 
@@ -195,8 +328,11 @@ final class LimenDesktopStore: ObservableObject {
         monitorTask?.cancel()
         monitorTask = Task { [weak self] in
             guard let self else { return }
+            self.startFIMIfNeeded()
             await self.refreshAll()
             await self.refreshWiFi(performScan: false)
+            await self.refreshHostSecurity()
+            await self.refreshUnifiedSecurityLogs()
             while !Task.isCancelled && self.isMonitoring {
                 let effectiveInterval = self.isAppActive
                     ? max(0.5, self.refreshInterval)
@@ -245,7 +381,10 @@ final class LimenDesktopStore: ObservableObject {
             listeningPortCount: listening.count,
             listeningPorts: listening,
             networkReport: networkReport,
-            wifiReport: wifiReport
+            wifiReport: wifiReport,
+            hardeningReport: hardeningReport,
+            flaggedPersistence: persistenceItems.filter { $0.riskLevel != .trusted },
+            baselineDrifts: baselineDrifts
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -262,6 +401,13 @@ final class LimenDesktopStore: ObservableObject {
         let prevTotals = self.prevByteTotals
         let prevIfaces = self.prevInterfaceCounters
         let coreRef = self.core
+        let currentBaseline = self.knownGoodBaseline
+        let cachedPersistence = self.persistenceItems
+        let cachedHostnames = self.resolvedHostnames
+        let currentWiFi = self.wifiReport
+        let beaconRef = self.beaconingTracker
+        let spoofRef = self.spoofingTracker
+        let privacyRef = self.privacyTracker
 
         do {
             let batch: TelemetryBatch = try await Task.detached(priority: .userInitiated) {
@@ -371,6 +517,22 @@ final class LimenDesktopStore: ObservableObject {
                     networkStats: stats
                 )
                 let history = coreRef.anomalyDetection.getAnomalyHistory()
+                let drifts = HostSecurityAuditor.evaluateDrift(
+                    baseline: currentBaseline,
+                    detailedPorts: dPorts,
+                    connections: snap.connections,
+                    processes: procs,
+                    persistenceItems: cachedPersistence
+                )
+                let beaconFindings = beaconRef.recordSnapshot(connections: snap.connections, at: now)
+                let wifiFindings = spoofRef.checkWiFiIntegrity(report: currentWiFi)
+                let allThreats = beaconFindings + wifiFindings
+                let intelHits = ThreatIntelService.shared.evaluateTelemetry(
+                    connections: snap.connections,
+                    resolvedHostnames: cachedHostnames
+                )
+                let hwState = HardwarePrivacyGuard.sampleState(interfaces: ifaces)
+                let hwAlerts = privacyRef.evaluate(state: hwState)
 
                 return TelemetryBatch(
                     processes: procs,
@@ -383,6 +545,11 @@ final class LimenDesktopStore: ObservableObject {
                     networkStats: stats,
                     activeAnomalies: detected,
                     anomalyHistory: history,
+                    baselineDrifts: drifts,
+                    networkThreats: allThreats,
+                    threatIntelHits: intelHits,
+                    privacyState: hwState,
+                    privacyAlerts: hwAlerts,
                     timestamp: now
                 )
             }.value
@@ -403,8 +570,30 @@ final class LimenDesktopStore: ObservableObject {
             self.networkStats = batch.networkStats
             self.activeAnomalies = batch.activeAnomalies
             self.anomalyHistory = batch.anomalyHistory
+            self.baselineDrifts = batch.baselineDrifts
+            self.privacyState = batch.privacyState
+            self.mergeNetworkThreats(batch.networkThreats)
+            self.threatIntelHits = batch.threatIntelHits
+            if !batch.privacyAlerts.isEmpty {
+                self.privacyAlerts = Array((batch.privacyAlerts + self.privacyAlerts).prefix(100))
+            }
+            self.recordTelemetryIntoTimeline(
+                anomalies: batch.activeAnomalies,
+                drifts: batch.baselineDrifts,
+                threats: batch.networkThreats,
+                intelHits: batch.threatIntelHits,
+                privacyAlerts: batch.privacyAlerts
+            )
+            self.expireFirewallRulesIfNeeded()
             self.lastUpdated = batch.timestamp
             self.baselineSamples += 1
+            self.refreshTickCounter += 1
+            if self.refreshTickCounter % 15 == 0 {
+                Task { [weak self] in
+                    await self?.refreshUnifiedSecurityLogs()
+                }
+            }
+            self.dispatchNotificationsIfNeeded(anomalies: batch.activeAnomalies, drifts: batch.baselineDrifts)
 
             self.sampleSeq += 1
             self.trafficHistory.append(TrafficSample(
@@ -424,6 +613,628 @@ final class LimenDesktopStore: ObservableObject {
     func clearAnomalyHistory() {
         core.anomalyDetection.clearHistory()
         anomalyHistory = []
+    }
+
+    func muteAnomaly(_ anomaly: Anomaly) {
+        let key = anomaly.ruleMuteKey
+        mutedAnomalyRules.insert(key)
+        UserDefaults.standard.set(Array(mutedAnomalyRules).sorted(), forKey: Self.mutedRulesDefaultsKey)
+        core.anomalyDetection.muteRule(key)
+        activeAnomalies.removeAll { $0.ruleMuteKey == key }
+    }
+
+    func unmuteAnomalyRule(_ key: String) {
+        mutedAnomalyRules.remove(key)
+        UserDefaults.standard.set(Array(mutedAnomalyRules).sorted(), forKey: Self.mutedRulesDefaultsKey)
+        core.anomalyDetection.unmuteRule(key)
+    }
+
+    func clearMutedAnomalyRules() {
+        mutedAnomalyRules.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.mutedRulesDefaultsKey)
+        core.anomalyDetection.clearMutedRules()
+    }
+
+    // MARK: - Host Security, Baseline & macOS Notifications
+
+    func refreshHostSecurity() async {
+        guard !isAuditingHostSecurity else { return }
+        isAuditingHostSecurity = true
+        defer { isAuditingHostSecurity = false }
+
+        let listeningPorts = detailedPorts.map(\.port)
+        let currentPorts = detailedPorts
+        let currentConns = connectionRows.map(\.connection)
+        let currentProcs = processes
+        let currentBaseline = knownGoodBaseline
+
+        let (hardening, persistence, drifts) = await Task.detached(priority: .utility) {
+            let report = HostSecurityAuditor.auditHardening(listeningPorts: listeningPorts)
+            let items = HostSecurityAuditor.auditPersistence()
+            let driftItems = HostSecurityAuditor.evaluateDrift(
+                baseline: currentBaseline,
+                detailedPorts: currentPorts,
+                connections: currentConns,
+                processes: currentProcs,
+                persistenceItems: items
+            )
+            return (report, items, driftItems)
+        }.value
+
+        self.hardeningReport = hardening
+        self.persistenceItems = persistence
+        self.baselineDrifts = drifts
+    }
+
+    func saveCurrentAsBaseline() {
+        let ports = detailedPorts
+        let persistence = persistenceItems
+        let baseline = HostSecurityAuditor.buildBaseline(
+            detailedPorts: ports,
+            persistenceItems: persistence
+        )
+        knownGoodBaseline = baseline
+        Self.saveBaselineToDisk(baseline)
+        baselineDrifts = HostSecurityAuditor.evaluateDrift(
+            baseline: baseline,
+            detailedPorts: ports,
+            connections: connectionRows.map(\.connection),
+            processes: processes,
+            persistenceItems: persistence
+        )
+        statusBanner = "Saved known-good baseline (\(baseline.approvedLANPorts.count) LAN ports, \(baseline.approvedPersistence.count) persistence entries)."
+    }
+
+    func clearSavedBaseline() {
+        knownGoodBaseline = nil
+        if let url = Self.baselineFileURL() {
+            try? FileManager.default.removeItem(at: url)
+        }
+        baselineDrifts = HostSecurityAuditor.evaluateDrift(
+            baseline: nil,
+            detailedPorts: detailedPorts,
+            connections: connectionRows.map(\.connection),
+            processes: processes,
+            persistenceItems: persistenceItems
+        )
+        statusBanner = "Cleared saved known-good baseline."
+    }
+
+    func setNotificationsEnabled(_ enabled: Bool) {
+        notificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.notificationsDefaultsKey)
+        #if canImport(UserNotifications)
+        if enabled && Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        #endif
+    }
+
+    private func dispatchNotificationsIfNeeded(anomalies: [Anomaly], drifts: [BaselineDriftItem]) {
+        guard notificationsEnabled else { return }
+        #if canImport(UserNotifications)
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+
+        for drift in drifts {
+            let key = "drift|\(drift.id)"
+            guard notifiedEventIDs.insert(key).inserted else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "Limen — \(drift.kind.rawValue)"
+            content.body = drift.detail
+            content.sound = .default
+            center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+        }
+
+        for anomaly in anomalies where anomaly.severity >= .high {
+            let key = "anomaly|\(anomaly.deduplicationKey)"
+            guard notifiedEventIDs.insert(key).inserted else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "Limen [\(anomaly.severity.rawValue)] — \(anomaly.title)"
+            content.body = anomaly.description
+            content.sound = .default
+            center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+        }
+
+        if notifiedEventIDs.count > 512 {
+            notifiedEventIDs.removeAll(keepingCapacity: true)
+        }
+        #endif
+    }
+
+    private static func baselineFileURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return appSupport
+            .appendingPathComponent("Limen", isDirectory: true)
+            .appendingPathComponent("known-good-baseline.json")
+    }
+
+    private static func loadBaselineFromDisk() -> KnownGoodBaseline? {
+        guard let url = baselineFileURL(),
+              let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(KnownGoodBaseline.self, from: data)
+    }
+
+    private static func saveBaselineToDisk(_ baseline: KnownGoodBaseline) {
+        guard let url = baselineFileURL() else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(baseline) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    // MARK: - Active Defense: PF Firewall, Process Freeze, IOC Scanner, FIM, Logs & Timeline
+
+    func startFIMIfNeeded() {
+        guard !isFIMActive else { return }
+        isFIMActive = true
+        fimMonitor.startWatching { [weak self] events in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.fimEvents = Array((events + self.fimEvents).prefix(200))
+                for ev in events {
+                    self.appendTimelineEvent(SecurityTimelineEvent(
+                        id: "tl-fim-\(ev.id)",
+                        timestamp: ev.detectedAt,
+                        source: .fim,
+                        severity: ev.severity,
+                        title: "File \(ev.changeType.rawValue): \((ev.path as NSString).lastPathComponent)",
+                        detail: ev.path,
+                        relatedPid: nil,
+                        relatedPort: nil,
+                        relatedAddress: nil
+                    ))
+                }
+            }
+        }
+    }
+
+    func toggleFIM(_ enabled: Bool) {
+        if enabled {
+            startFIMIfNeeded()
+        } else {
+            fimMonitor.stopWatching()
+            isFIMActive = false
+        }
+    }
+
+    func refreshUnifiedSecurityLogs() async {
+        guard !isQueryingLogs else { return }
+        isQueryingLogs = true
+        defer { isQueryingLogs = false }
+        let events = await Task.detached(priority: .utility) {
+            UnifiedLogSecurityMonitor.queryRecentSecurityLogs(lastMinutes: 10)
+        }.value
+        self.securityLogEvents = events
+        for ev in events where ev.severity >= .high {
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-log-\(ev.id)",
+                timestamp: ev.timestamp,
+                source: .unifiedLog,
+                severity: ev.severity,
+                title: "\(ev.category.rawValue) (\(ev.processName))",
+                detail: ev.message,
+                relatedPid: nil,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+        }
+    }
+
+    func requestBlockIP(_ rawIP: String, duration: FirewallRuleDuration, reason: String = "Blocked by defender") {
+        guard let validIP = FirewallContainmentService.validateIPOrCIDR(rawIP) else {
+            statusBanner = "Invalid or protected IP/CIDR: '\(rawIP)' (loopback & wildcard are blocked for safety)."
+            return
+        }
+        let expiresAt = duration.seconds.map { Date().addingTimeInterval($0) }
+        var nextRules = firewallRules.filter { !($0.kind == .blockIP && $0.target == validIP) }
+        nextRules.insert(FirewallBlockRule(
+            kind: .blockIP,
+            target: validIP,
+            proto: "any",
+            reason: reason,
+            expiresAt: expiresAt
+        ), at: 0)
+        applyFirewallState(
+            rules: nextRules,
+            lockdown: isLockdownEnabled,
+            description: "Block \(validIP) (\(duration.rawValue)) in PF anchor \(FirewallContainmentService.pfAnchorName)",
+            successNote: "Blocked \(validIP) via PF (\(duration.rawValue))."
+        )
+    }
+
+    func requestShieldPort(_ port: UInt16, proto: String, duration: FirewallRuleDuration, reason: String = "LAN exposure shielded") {
+        guard port > 0 else { return }
+        let normProto = ["tcp", "udp"].contains(proto.lowercased()) ? proto.lowercased() : "any"
+        let expiresAt = duration.seconds.map { Date().addingTimeInterval($0) }
+        var nextRules = firewallRules.filter { !($0.kind == .shieldLANPort && $0.target == "\(port)" && $0.proto == normProto) }
+        nextRules.insert(FirewallBlockRule(
+            kind: .shieldLANPort,
+            target: "\(port)",
+            proto: normProto,
+            reason: reason,
+            expiresAt: expiresAt
+        ), at: 0)
+        applyFirewallState(
+            rules: nextRules,
+            lockdown: isLockdownEnabled,
+            description: "Shield port :\(port)/\(normProto.uppercased()) from LAN (allow lo0 only)",
+            successNote: "Shielded port :\(port) from LAN via PF."
+        )
+    }
+
+    func requestRemoveFirewallRule(id: String) {
+        let nextRules = firewallRules.filter { $0.id != id }
+        applyFirewallState(
+            rules: nextRules,
+            lockdown: isLockdownEnabled,
+            description: "Remove firewall rule from PF anchor \(FirewallContainmentService.pfAnchorName)",
+            successNote: "Removed PF rule."
+        )
+    }
+
+    func requestFlushFirewallRules() {
+        applyFirewallState(
+            rules: [],
+            lockdown: false,
+            description: "Flush all Limen rules and disable emergency lockdown",
+            successNote: "Flushed PF anchor \(FirewallContainmentService.pfAnchorName)."
+        )
+    }
+
+    func requestToggleLockdown(_ enabled: Bool) {
+        applyFirewallState(
+            rules: firewallRules,
+            lockdown: enabled,
+            description: enabled
+                ? "Enable Emergency Host Lockdown (drop all non-loopback traffic except DHCP)"
+                : "Disable Emergency Host Lockdown",
+            successNote: enabled ? "Emergency host lockdown ENABLED." : "Emergency host lockdown disabled."
+        )
+    }
+
+    private func applyFirewallState(
+        rules: [FirewallBlockRule],
+        lockdown: Bool,
+        description: String,
+        successNote: String,
+        password: String? = nil
+    ) {
+        guard !isApplyingFirewall else { return }
+        isApplyingFirewall = true
+        firewallAuthError = nil
+        pendingFirewallRules = rules
+        pendingLockdownState = lockdown
+        pendingFirewallDescription = description
+        pendingFirewallSuccessMessage = successNote
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = FirewallContainmentService.applyAnchorRules(
+                rules: rules,
+                lockdownEnabled: lockdown,
+                password: password
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isApplyingFirewall = false
+                switch result {
+                case .success(let msg):
+                    self.firewallRules = rules.filter { !$0.isExpired }
+                    self.isLockdownEnabled = lockdown
+                    self.showFirewallPasswordSheet = false
+                    self.firewallAuthError = nil
+                    self.pendingFirewallRules = nil
+                    self.pendingLockdownState = nil
+                    self.statusBanner = successNote
+                    self.appendTimelineEvent(SecurityTimelineEvent(
+                        id: "tl-fw-\(UUID().uuidString)",
+                        timestamp: Date(),
+                        source: .firewall,
+                        severity: lockdown ? .critical : .medium,
+                        title: successNote,
+                        detail: msg,
+                        relatedPid: nil,
+                        relatedPort: nil,
+                        relatedAddress: nil
+                    ))
+                case .requiresPassword:
+                    self.showFirewallPasswordSheet = true
+                    self.firewallAuthError = nil
+                case .authFailed(let err):
+                    self.showFirewallPasswordSheet = true
+                    self.firewallAuthError = err
+                case .blockedSafety(let err), .failed(let err):
+                    self.showFirewallPasswordSheet = false
+                    self.statusBanner = "PF error: \(err)"
+                }
+            }
+        }
+    }
+
+    func submitFirewallSudoPassword(_ password: String) {
+        guard !password.isEmpty,
+              let rules = pendingFirewallRules,
+              let lockdown = pendingLockdownState else { return }
+        applyFirewallState(
+            rules: rules,
+            lockdown: lockdown,
+            description: pendingFirewallDescription,
+            successNote: pendingFirewallSuccessMessage ?? "Updated PF anchor.",
+            password: password
+        )
+    }
+
+    func cancelFirewallPasswordPrompt() {
+        showFirewallPasswordSheet = false
+        isApplyingFirewall = false
+        firewallAuthError = nil
+        pendingFirewallRules = nil
+        pendingLockdownState = nil
+    }
+
+    private func expireFirewallRulesIfNeeded() {
+        let expired = firewallRules.filter(\.isExpired)
+        guard !expired.isEmpty else { return }
+        let remaining = firewallRules.filter { !$0.isExpired }
+        firewallRules = remaining
+        Task.detached(priority: .utility) {
+            if FirewallContainmentService.hasCachedSudoTicket() {
+                _ = FirewallContainmentService.applyAnchorRules(
+                    rules: remaining,
+                    lockdownEnabled: false,
+                    password: nil
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    func suspendProcess(pid: Int32, reason: String = "Suspended from Limen") -> String {
+        guard let proc = processes.first(where: { $0.id == pid }) else {
+            return "Process PID \(pid) not found."
+        }
+        let res = FirewallContainmentService.suspendProcess(pid: pid, name: proc.name, userId: proc.userId)
+        switch res {
+        case .success(let msg):
+            if !suspendedProcesses.contains(where: { $0.pid == pid }) {
+                suspendedProcesses.insert(SuspendedProcessEntry(pid: pid, name: proc.name, reason: reason), at: 0)
+            }
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-suspend-\(pid)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .containment,
+                severity: .medium,
+                title: "Suspended \(proc.name) (PID \(pid))",
+                detail: msg,
+                relatedPid: pid,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+            statusBanner = msg
+            return msg
+        case .blockedSafety(let msg), .failed(let msg), .authFailed(let msg):
+            statusBanner = msg
+            return msg
+        case .requiresPassword:
+            return "Administrator privileges required."
+        }
+    }
+
+    @discardableResult
+    func resumeProcess(pid: Int32) -> String {
+        let name = suspendedProcesses.first(where: { $0.pid == pid })?.name
+            ?? processes.first(where: { $0.id == pid })?.name
+            ?? "PID \(pid)"
+        let res = FirewallContainmentService.resumeProcess(pid: pid, name: name)
+        switch res {
+        case .success(let msg):
+            suspendedProcesses.removeAll { $0.pid == pid }
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-resume-\(pid)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .containment,
+                severity: .low,
+                title: "Resumed \(name) (PID \(pid))",
+                detail: msg,
+                relatedPid: pid,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+            statusBanner = msg
+            return msg
+        case .blockedSafety(let msg), .failed(let msg), .authFailed(let msg):
+            statusBanner = msg
+            return msg
+        case .requiresPassword:
+            return "Administrator privileges required."
+        }
+    }
+
+    func scanProcessBinary(pid: Int32) async -> BinaryIOCScanReport? {
+        guard let proc = processes.first(where: { $0.id == pid }),
+              let path = proc.path else {
+            statusBanner = "No executable path available for PID \(pid)."
+            return nil
+        }
+        return await scanBinaryAtPath(path, pid: pid, processName: proc.name)
+    }
+
+    func scanBinaryAtPath(_ path: String, pid: Int32? = nil, processName: String? = nil) async -> BinaryIOCScanReport {
+        isScanningBinary = true
+        defer { isScanningBinary = false }
+        let report = await Task.detached(priority: .userInitiated) {
+            ThreatIntelService.scanBinary(atPath: path, pid: pid, processName: processName)
+        }.value
+        self.lastBinaryScanReport = report
+        if report.intelHit != nil || !report.matchedSignatures.isEmpty || report.riskScore >= 40 {
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-scan-\((path as NSString).lastPathComponent)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .threatIntel,
+                severity: report.intelHit != nil ? .critical : (report.riskScore >= 50 ? .high : .medium),
+                title: "IOC Scan: \((path as NSString).lastPathComponent) (Risk \(report.riskScore)/100)",
+                detail: report.matchedSignatures.isEmpty ? report.trustInfo.summary : "Matched: \(report.matchedSignatures.joined(separator: ", "))",
+                relatedPid: pid,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+        }
+        return report
+    }
+
+    func addCustomIOC(type: IOCIndicatorType, value: String, label: String, severity: AnomalySeverity) {
+        let entry = IOCEntry(type: type, value: value, label: label, severity: severity, isBuiltIn: false)
+        ThreatIntelService.shared.addCustomIOC(entry)
+        ThreatIntelService.shared.saveCustomIOCs()
+        customIOCs = ThreatIntelService.shared.getCustomIOCs()
+        statusBanner = "Added \(type.rawValue) IOC: \(value)"
+    }
+
+    func removeCustomIOC(id: String) {
+        ThreatIntelService.shared.removeCustomIOC(id: id)
+        ThreatIntelService.shared.saveCustomIOCs()
+        customIOCs = ThreatIntelService.shared.getCustomIOCs()
+    }
+
+    func mergeNetworkThreats(_ incoming: [NetworkThreatFinding]) {
+        guard !incoming.isEmpty else { return }
+        var map = Dictionary(uniqueKeysWithValues: networkThreats.map { ($0.id, $0) })
+        for finding in incoming {
+            map[finding.id] = finding
+        }
+        networkThreats = Array(map.values.sorted {
+            if $0.severity != $1.severity { return $0.severity > $1.severity }
+            return $0.detectedAt > $1.detectedAt
+        }.prefix(100))
+    }
+
+    private func appendTimelineEvent(_ event: SecurityTimelineEvent) {
+        if let idx = timelineEvents.firstIndex(where: { $0.id == event.id }) {
+            timelineEvents.remove(at: idx)
+        }
+        timelineEvents.insert(event, at: 0)
+        if timelineEvents.count > 500 {
+            timelineEvents = Array(timelineEvents.prefix(500))
+        }
+    }
+
+    private func recordTelemetryIntoTimeline(
+        anomalies: [Anomaly],
+        drifts: [BaselineDriftItem],
+        threats: [NetworkThreatFinding],
+        intelHits: [ThreatIntelHit],
+        privacyAlerts: [HardwarePrivacyAlert]
+    ) {
+        var added = false
+        var existingIDs = Set(timelineEvents.map(\.id))
+
+        for a in anomalies {
+            let id = "tl-anom-\(a.deduplicationKey)"
+            if existingIDs.insert(id).inserted {
+                timelineEvents.append(SecurityTimelineEvent(
+                    id: id, timestamp: a.timestamp, source: .anomaly, severity: a.severity,
+                    title: a.title, detail: a.description,
+                    relatedPid: a.relatedPid, relatedPort: a.relatedPort, relatedAddress: a.relatedAddress
+                ))
+                added = true
+            }
+        }
+        for d in drifts {
+            let id = "tl-drift-\(d.id)"
+            if existingIDs.insert(id).inserted {
+                timelineEvents.append(SecurityTimelineEvent(
+                    id: id, timestamp: d.detectedAt, source: .baseline, severity: d.severity,
+                    title: d.title, detail: d.detail,
+                    relatedPid: d.relatedPid, relatedPort: d.relatedPort, relatedAddress: nil
+                ))
+                added = true
+            }
+        }
+        for t in threats {
+            let id = "tl-nids-\(t.id)"
+            if existingIDs.insert(id).inserted {
+                timelineEvents.append(SecurityTimelineEvent(
+                    id: id, timestamp: t.detectedAt, source: .nids, severity: t.severity,
+                    title: t.title, detail: t.detail,
+                    relatedPid: t.relatedPid, relatedPort: t.relatedPort, relatedAddress: t.relatedAddress
+                ))
+                added = true
+            }
+        }
+        for h in intelHits {
+            let id = "tl-intel-\(h.id)"
+            if existingIDs.insert(id).inserted {
+                timelineEvents.append(SecurityTimelineEvent(
+                    id: id, timestamp: h.detectedAt, source: .threatIntel, severity: h.indicator.severity,
+                    title: "IOC Match: \(h.indicator.label)", detail: h.context,
+                    relatedPid: h.relatedPid, relatedPort: h.relatedPort, relatedAddress: h.relatedAddress
+                ))
+                added = true
+            }
+        }
+        for p in privacyAlerts {
+            let id = "tl-priv-\(p.id)"
+            if existingIDs.insert(id).inserted {
+                timelineEvents.append(SecurityTimelineEvent(
+                    id: id, timestamp: p.detectedAt, source: .privacy, severity: p.severity,
+                    title: p.title, detail: p.detail,
+                    relatedPid: nil, relatedPort: nil, relatedAddress: nil
+                ))
+                added = true
+            }
+        }
+
+        if added {
+            timelineEvents.sort { $0.timestamp > $1.timestamp }
+            if timelineEvents.count > 500 {
+                timelineEvents = Array(timelineEvents.prefix(500))
+            }
+        }
+    }
+
+    func exportForensicBundleJSON() -> Data? {
+        var externalConns: [NetworkConnection] = []
+        externalConns.reserveCapacity(connectionRows.count)
+        for row in connectionRows {
+            let conn = row.connection
+            if conn.state == .established &&
+                conn.remoteAddress != "127.0.0.1" &&
+                conn.remoteAddress != "::1" &&
+                conn.remoteAddress != "*" {
+                externalConns.append(conn)
+            }
+        }
+        let bundle = ForensicBundleExport(
+            exportedAt: Date(),
+            hardwareProfile: hardwareProfile,
+            defensiveScore: defensiveScore,
+            lockdownEnabled: isLockdownEnabled,
+            firewallRules: firewallRules,
+            suspendedProcesses: suspendedProcesses,
+            timelineEvents: timelineEvents,
+            activeAnomalies: activeAnomalies,
+            networkThreats: networkThreats,
+            threatIntelHits: threatIntelHits,
+            fimEvents: fimEvents,
+            privacyState: privacyState,
+            privacyAlerts: privacyAlerts,
+            securityLogEvents: securityLogEvents,
+            hardeningReport: hardeningReport,
+            flaggedPersistence: persistenceItems.filter { $0.riskLevel != .trusted },
+            baselineDrifts: baselineDrifts,
+            externalConnections: externalConns
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try? encoder.encode(bundle)
     }
 
     // MARK: - Defensive Actions (Process & Port Control)
@@ -555,6 +1366,7 @@ final class PacketAnalyzerStore: ObservableObject {
     @Published var packetStats: PacketStatisticsReport?
     @Published var expertReport: ExpertAnalysisReport?
     @Published var streams: [StreamSummary] = []
+    @Published var packetThreats: [NetworkThreatFinding] = []
     @Published var isLoadingPackets = false
     @Published var isFiltering = false
     @Published var packetLoadSummary: String?
@@ -574,6 +1386,7 @@ final class PacketAnalyzerStore: ObservableObject {
                 let stats = PacketStatisticsEngine.analyze(packets: dissected)
                 let expert = PacketExpertAnalyzer.analyze(packets: dissected)
                 let streams = StreamReassembler.listStreams(packets: dissected)
+                let threats = NetworkThreatAnalyzer.analyzePackets(dissected)
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
 
                 await MainActor.run {
@@ -582,6 +1395,7 @@ final class PacketAnalyzerStore: ObservableObject {
                     self.packetStats = stats
                     self.expertReport = expert
                     self.streams = streams
+                    self.packetThreats = threats
                     self.packetLoadSummary = String(
                         format: "%d packets dissected on %d P-cores in %.1f ms",
                         dissected.count,

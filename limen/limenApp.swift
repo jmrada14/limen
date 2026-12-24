@@ -38,6 +38,10 @@ struct LimenApp: App {
                     .keyboardShortcut("6", modifiers: .command)
                 Button("AI Assistant") { desktopStore.selectedSection = .assistant }
                     .keyboardShortcut("7", modifiers: .command)
+                Button("Host Security") { desktopStore.selectedSection = .hostSecurity }
+                    .keyboardShortcut("8", modifiers: .command)
+                Button("Active Defense") { desktopStore.selectedSection = .activeDefense }
+                    .keyboardShortcut("9", modifiers: .command)
                 Divider()
                 Button(desktopStore.isMonitoring ? "Pause Monitoring" : "Resume Monitoring") {
                     desktopStore.toggleMonitoring()

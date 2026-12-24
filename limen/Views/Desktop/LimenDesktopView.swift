@@ -32,6 +32,22 @@ struct LimenDesktopView: View {
                             .padding(.vertical, 1)
                             .background(Color.red.opacity(0.18), in: Capsule())
                             .foregroundStyle(.red)
+                    } else if section == .hostSecurity && store.hostSecurityWarningCount > 0 {
+                        Text("\(store.hostSecurityWarningCount)")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if section == .activeDefense && store.activeDefenseBadgeCount > 0 {
+                        Text("\(store.activeDefenseBadgeCount)")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background((store.isLockdownEnabled ? Color.red : Color.purple).opacity(0.18), in: Capsule())
+                            .foregroundStyle(store.isLockdownEnabled ? .red : .purple)
                     }
                 }
                 .padding(.vertical, 2)
@@ -77,6 +93,10 @@ struct LimenDesktopView: View {
                     SurfaceControlView(store: store)
                 case .wifi:
                     WiFiSecurityView(store: store)
+                case .hostSecurity:
+                    HostSecurityView(store: store)
+                case .activeDefense:
+                    ActiveDefenseView(store: store, packetStore: packetStore)
                 case .packets:
                     PacketAnalyzerView(store: packetStore)
                 case .assistant:
@@ -132,6 +152,9 @@ struct LimenDesktopView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             store.isAppActive = false
         }
+        .sheet(isPresented: $store.showFirewallPasswordSheet) {
+            FirewallPasswordSheet(store: store)
+        }
     }
 
     private func exportSecurityReport() {
@@ -152,5 +175,82 @@ struct LimenDesktopView: View {
                 store.statusBanner = "Export failed: \(error.localizedDescription)"
             }
         }
+    }
+}
+
+private struct FirewallPasswordSheet: View {
+    @ObservedObject var store: LimenDesktopStore
+    @State private var password = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "flame.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Administrator Password Required")
+                        .font(.headline)
+                    Text("PF Anchor: \(FirewallContainmentService.pfAnchorName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(store.pendingFirewallDescription.isEmpty
+                 ? "Modifying macOS PF firewall rules requires sudo authentication. Your password is used once and never stored."
+                 : store.pendingFirewallDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SecureField("macOS Password", text: $password)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFocused)
+                .disabled(store.isApplyingFirewall)
+                .onSubmit { submit() }
+
+            if let err = store.firewallAuthError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(err).font(.caption).foregroundStyle(.red)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    password = ""
+                    store.cancelFirewallPasswordPrompt()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    submit()
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isApplyingFirewall {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(store.isApplyingFirewall ? "Applying…" : "Authenticate & Apply")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(password.isEmpty || store.isApplyingFirewall)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+        .onAppear { isFocused = true }
+        .onDisappear { password = "" }
+    }
+
+    private func submit() {
+        let pw = password
+        guard !pw.isEmpty, !store.isApplyingFirewall else { return }
+        password = ""
+        store.submitFirewallSudoPassword(pw)
     }
 }

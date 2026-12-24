@@ -162,8 +162,16 @@ struct NetworkSecurityView: View {
                     .width(min: 52, ideal: 62, max: 76)
 
                     TableColumn("Process") { conn in
-                        Text(conn.processName ?? "-")
-                            .font(.caption)
+                        HStack(spacing: 4) {
+                            Text(conn.processName ?? "-")
+                                .font(.caption)
+                                .lineLimit(1)
+                            if store.threatIntelHits.contains(where: { $0.relatedAddress == conn.remoteAddress }) {
+                                StatusPill(text: "INTEL HIT", color: .red)
+                            } else if store.networkThreats.contains(where: { $0.kind == .c2Beaconing && $0.relatedAddress == conn.remoteAddress }) {
+                                StatusPill(text: "BEACONING", color: .orange)
+                            }
+                        }
                     }
                 }
                 .frame(minWidth: 480)
@@ -190,6 +198,11 @@ struct NetworkSecurityView: View {
                         text: row.state.rawValue,
                         color: row.state == .established ? .green : (row.state == .listen ? .blue : .secondary)
                     )
+                    if store.threatIntelHits.contains(where: { $0.relatedAddress == row.remoteAddress }) {
+                        StatusPill(text: "INTEL HIT", color: .red)
+                    } else if store.networkThreats.contains(where: { $0.kind == .c2Beaconing && $0.relatedAddress == row.remoteAddress }) {
+                        StatusPill(text: "BEACONING", color: .orange)
+                    }
                     Spacer()
                 }
 
@@ -224,6 +237,22 @@ struct NetworkSecurityView: View {
                 .font(.caption)
 
                 if let pid = row.pid {
+                    let isExternal = !row.remoteAddress.isEmpty && row.remoteAddress != "*" && row.remoteAddress != "0.0.0.0" && row.remoteAddress != "::" && row.remoteAddress != "127.0.0.1" && row.remoteAddress != "::1"
+                    if isExternal {
+                        Divider()
+                        Menu {
+                            ForEach(FirewallRuleDuration.allCases, id: \.self) { dur in
+                                Button("Block for \(dur.rawValue)") {
+                                    store.requestBlockIP(row.remoteAddress, duration: dur, reason: "Blocked from connection inspector (\(row.processName ?? "PID \(pid)"))")
+                                    actionFeedback = "Prepared PF block for \(row.remoteAddress) (\(dur.rawValue))."
+                                }
+                            }
+                        } label: {
+                            Label("Block Remote IP (PF)", systemImage: "flame.fill")
+                        }
+                        .controlSize(.small)
+                    }
+
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Binary Trust")

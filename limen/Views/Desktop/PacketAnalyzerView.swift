@@ -27,9 +27,12 @@ struct PacketAnalyzerView: View {
 
     @State private var showFileImporter = false
     @State private var showLiveCaptureBar = false
+    @State private var tailNewestDuringLive = true
     @State private var pulseCaptureDot = false
     @State private var exportStatusBanner: String?
     @State private var exportErrorBanner: String?
+    @State private var sudoPassword: String = ""
+    @FocusState private var isPasswordFieldFocused: Bool
 
     enum SubMode: String, CaseIterable {
         case inspector = "Inspector"
@@ -43,8 +46,15 @@ struct PacketAnalyzerView: View {
         let span: ByteSpan?
     }
 
+    private var displayedPackets: [DissectedPacket] {
+        if captureController.isCapturing && tailNewestDuringLive {
+            return Array(store.filteredPackets.reversed())
+        }
+        return store.filteredPackets
+    }
+
     private var selectedPacket: DissectedPacket? {
-        store.filteredPackets.first(where: { $0.id == selectedPacketID }) ?? store.filteredPackets.first
+        displayedPackets.first(where: { $0.id == selectedPacketID }) ?? displayedPackets.first
     }
 
     var body: some View {
@@ -83,6 +93,7 @@ struct PacketAnalyzerView: View {
                     HStack(spacing: 10) {
                         Button("Open Capture File…") { showFileImporter = true }
                             .buttonStyle(.borderedProminent)
+                            .fixedSize()
                         Button("Live Capture…") {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 showLiveCaptureBar = true
@@ -92,10 +103,13 @@ struct PacketAnalyzerView: View {
                             }
                         }
                         .buttonStyle(.bordered)
-                        Button("Load Defensive Sample Trace") { store.loadSampleSecurityCapture() }
+                        .fixedSize()
+                        Button("Load Sample Trace") { store.loadSampleSecurityCapture() }
                             .buttonStyle(.bordered)
+                            .fixedSize()
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 switch subMode {
                 case .inspector:
@@ -109,10 +123,15 @@ struct PacketAnalyzerView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
+            captureController.refreshBPFAccess()
             if captureController.availableDevices.isEmpty {
                 captureController.refreshDevices()
             }
+        }
+        .sheet(isPresented: $captureController.showPasswordSheet) {
+            sudoPasswordSheet
         }
         .onChange(of: selectedPacketID) { _, _ in
             highlightedSpan = nil
@@ -289,13 +308,36 @@ struct PacketAnalyzerView: View {
                 }
 
             Picker("Max", selection: $captureController.maxPackets) {
-                Text("50 pkts").tag(50)
                 Text("200 pkts").tag(200)
-                Text("1000 pkts").tag(1000)
+                Text("1,000 pkts").tag(1000)
+                Text("5,000 pkts").tag(5000)
+                Text("Continuous (10k ring)").tag(0)
             }
-            .frame(width: 118)
+            .frame(width: 158)
             .controlSize(.small)
             .disabled(captureController.isCapturing)
+
+            Toggle("Tail", isOn: $tailNewestDuringLive)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .help("Keep newest captured packets at the top of the table during live capture")
+
+            if captureController.hasDirectBPFAccess {
+                Menu {
+                    Button("Lock /dev/bpf* (0600)") {
+                        captureController.requestRevokeDirectBPFAccess()
+                    }
+                    .disabled(captureController.isCapturing)
+                } label: {
+                    StatusPill(text: "BPF DIRECT", color: .green)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("/dev/bpf* is readable by admin group — native zero-password libpcap active")
+            } else {
+                StatusPill(text: "SUDO", color: .secondary)
+                    .help("Live capture will prompt for sudo password (or grant session BPF access in the dialog)")
+            }
 
             if captureController.isCapturing {
                 Button {
@@ -306,12 +348,17 @@ struct PacketAnalyzerView: View {
                             .fill(Color.white)
                             .frame(width: 6, height: 6)
                             .opacity(pulseCaptureDot ? 0.3 : 1.0)
-                        Text("Stop (\(captureController.capturedCount)/\(captureController.maxPackets))")
+                        if captureController.maxPackets == 0 {
+                            Text("Stop (\(captureController.totalCapturedPackets))")
+                        } else {
+                            Text("Stop (\(captureController.totalCapturedPackets)/\(captureController.maxPackets))")
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.small)
+                .fixedSize()
             } else {
                 Button {
                     startLiveCapture()
@@ -387,6 +434,13 @@ struct PacketAnalyzerView: View {
                     .foregroundStyle(.primary)
                 Spacer()
                 if captureController.isPermissionError {
+                    Button("Authenticate with Sudo…") {
+                        startLiveCapture()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .fixedSize()
+
                     Button("Copy CLI Command") {
                         let cmd = "sudo limen pkt capture -i \(captureController.selectedInterface) -w out.pcap"
                         NSPasteboard.general.clearContents()
@@ -395,6 +449,7 @@ struct PacketAnalyzerView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .fixedSize()
                 }
                 Button {
                     captureController.errorMessage = nil
@@ -449,7 +504,7 @@ struct PacketAnalyzerView: View {
     private var inspectorThreePane: some View {
         VSplitView {
             // Top: Packet List
-            Table(store.filteredPackets, selection: $selectedPacketID) {
+            Table(displayedPackets, selection: $selectedPacketID) {
                 TableColumn("#") { p in
                     Text("\(p.number)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                 }
@@ -472,6 +527,19 @@ struct PacketAnalyzerView: View {
                         .font(.system(.caption, design: .monospaced))
                 }
                 .width(min: 130, ideal: 165)
+
+                TableColumn("Process") { p in
+                    if let name = p.processName {
+                        Text(verbatim: p.pid.map { "\(name) (\($0))" } ?? name)
+                            .font(.system(.caption2, design: .monospaced))
+                            .lineLimit(1)
+                    } else {
+                        Text("-")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .width(min: 80, ideal: 115, max: 155)
 
                 TableColumn("Proto") { p in
                     StatusPill(text: p.topProtocol, color: protoColor(p.topProtocol))
@@ -786,6 +854,100 @@ struct PacketAnalyzerView: View {
                 .padding(20)
             }
         }
+    }
+
+    // MARK: - Sudo Password Sheet
+
+    private var sudoPasswordSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Administrator Password Required")
+                        .font(.headline)
+                    Text(captureController.passwordSheetPurpose == .revokeBPF
+                         ? "Restore /dev/bpf* permissions to root:wheel (0600)"
+                         : "Live packet capture on \(captureController.selectedInterface)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(captureController.passwordSheetPurpose == .revokeBPF
+                 ? "This locks /dev/bpf* back to root-only access so future captures require sudo."
+                 : "Live packet capture on \(captureController.selectedInterface) requires /dev/bpf access via sudo. Your password is used once and never stored.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SecureField("macOS Password", text: $sudoPassword)
+                .textFieldStyle(.roundedBorder)
+                .focused($isPasswordFieldFocused)
+                .disabled(captureController.isAuthenticating)
+                .onSubmit {
+                    submitSudoPassword()
+                }
+
+            if captureController.passwordSheetPurpose == .capture {
+                Toggle("Grant BPF capture access until reboot (skip password next time)", isOn: $captureController.grantBPFAccessOnAuth)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(captureController.isAuthenticating)
+            }
+
+            if let authErr = captureController.authErrorMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(authErr)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    sudoPassword = ""
+                    captureController.cancelPasswordPrompt()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    submitSudoPassword()
+                } label: {
+                    HStack(spacing: 6) {
+                        if captureController.isAuthenticating {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(captureController.isAuthenticating
+                             ? "Working…"
+                             : (captureController.passwordSheetPurpose == .revokeBPF ? "Lock /dev/bpf*" : "Authenticate & Capture"))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(sudoPassword.isEmpty || captureController.isAuthenticating)
+            }
+        }
+        .padding(20)
+        .frame(width: 390)
+        .onAppear {
+            isPasswordFieldFocused = true
+        }
+        .onDisappear {
+            sudoPassword = ""
+        }
+    }
+
+    private func submitSudoPassword() {
+        let pw = sudoPassword
+        guard !pw.isEmpty, !captureController.isAuthenticating else { return }
+        sudoPassword = ""
+        captureController.submitSudoPassword(pw, into: store)
     }
 
     // MARK: - Actions & Helpers
