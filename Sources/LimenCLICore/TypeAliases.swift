@@ -9,5 +9,5 @@
 import struct LimenCore.Port
 import struct LimenCore.Process
 
-typealias LimenPort = Port
-typealias LimenProcess = Process
+public typealias LimenPort = Port
+public typealias LimenProcess = Process

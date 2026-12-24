@@ -3,6 +3,7 @@
 //  LimenCLICore
 //
 //  Cross-platform POSIX raw-mode terminal controller, alternate screen buffer,
+//  SIGWINCH resize handling, async-signal-safe SIGTERM/SIGHUP/SIGQUIT cleanup,
 //  window size detection, and escape-sequence key event parser.
 //
 
@@ -16,6 +17,8 @@ import Glibc
 public enum KeyEvent: Equatable, Sendable {
     case up
     case down
+    case left
+    case right
     case pageUp
     case pageDown
     case home
@@ -29,6 +32,7 @@ public enum KeyEvent: Equatable, Sendable {
     case ctrlC
     case ctrlD
     case ctrlF
+    case resize
     case char(Character)
 }
 
@@ -42,10 +46,36 @@ public struct TerminalSize: Equatable, Sendable {
     }
 }
 
+// Async-signal-safe global terminal state used only while raw mode is active.
+private var gSavedTermios = termios()
+private var gHasSavedTermios: sig_atomic_t = 0
+private var gResizeFlag: sig_atomic_t = 0
+
+private let gRestoreSequence: [UInt8] = Array("\u{1B}[?25h\u{1B}[?1049l".utf8)
+
+private func handleSigWinch(_ sig: Int32) {
+    gResizeFlag = 1
+}
+
+private func handleFatalSignal(_ sig: Int32) {
+    gRestoreSequence.withUnsafeBufferPointer { ptr in
+        if let base = ptr.baseAddress {
+            _ = write(STDOUT_FILENO, base, ptr.count)
+        }
+    }
+    if gHasSavedTermios != 0 {
+        _ = tcsetattr(STDIN_FILENO, TCSANOW, &gSavedTermios)
+        gHasSavedTermios = 0
+    }
+    signal(sig, SIG_DFL)
+    raise(sig)
+}
+
 public final class TerminalController {
     private var originalTermios: termios?
     private var isInAlternateScreen = false
     private var isCursorHidden = false
+    private var signalHandlersInstalled = false
 
     public init() {}
 
@@ -76,11 +106,12 @@ public final class TerminalController {
             ])
         }
         originalTermios = raw
+        gSavedTermios = raw
+        gHasSavedTermios = 1
+        gResizeFlag = 0
 
         raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG)
         raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
-        // Preserve OPOST so newlines render cleanly without manual \r\n everywhere,
-        // while we also explicitly write \r\n for full compatibility.
         withUnsafeMutableBytes(of: &raw.c_cc) { buf in
             buf[Int(VMIN)] = 1
             buf[Int(VTIME)] = 0
@@ -88,17 +119,20 @@ public final class TerminalController {
 
         guard tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == 0 else {
             originalTermios = nil
+            gHasSavedTermios = 0
             throw NSError(domain: "LimenTerminal", code: Int(errno), userInfo: [
                 NSLocalizedDescriptionKey: "Failed to enable raw terminal mode."
             ])
         }
 
+        installSignalHandlers()
         writeRaw("\u{1B}[?1049h\u{1B}[?25l\u{1B}[2J\u{1B}[H")
         isInAlternateScreen = true
         isCursorHidden = true
     }
 
     public func restore() {
+        removeSignalHandlers()
         if isCursorHidden {
             writeRaw("\u{1B}[?25h")
             isCursorHidden = false
@@ -111,6 +145,35 @@ public final class TerminalController {
             _ = tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
             originalTermios = nil
         }
+        gHasSavedTermios = 0
+        gResizeFlag = 0
+    }
+
+    private func installSignalHandlers() {
+        guard !signalHandlersInstalled else { return }
+        signal(SIGWINCH, handleSigWinch)
+        signal(SIGTERM, handleFatalSignal)
+        signal(SIGHUP, handleFatalSignal)
+        signal(SIGQUIT, handleFatalSignal)
+        signalHandlersInstalled = true
+    }
+
+    private func removeSignalHandlers() {
+        guard signalHandlersInstalled else { return }
+        signal(SIGWINCH, SIG_DFL)
+        signal(SIGTERM, SIG_DFL)
+        signal(SIGHUP, SIG_DFL)
+        signal(SIGQUIT, SIG_DFL)
+        signalHandlersInstalled = false
+    }
+
+    private func consumeResizeFlag() -> Bool {
+        if gResizeFlag != 0 {
+            gResizeFlag = 0
+            signal(SIGWINCH, handleSigWinch)
+            return true
+        }
+        return false
     }
 
     public func writeRaw(_ text: String) {
@@ -130,7 +193,12 @@ public final class TerminalController {
     }
 
     public func readKey(timeoutMs: Int32 = -1) -> KeyEvent? {
-        guard let first = readByte(timeoutMs: timeoutMs) else { return nil }
+        if consumeResizeFlag() {
+            return .resize
+        }
+        guard let first = readByte(timeoutMs: timeoutMs, breakOnResize: true) else {
+            return consumeResizeFlag() ? .resize : nil
+        }
 
         switch first {
         case 0x01: return .ctrlA
@@ -147,7 +215,6 @@ public final class TerminalController {
             if first < 0x80 {
                 return .char(Character(UnicodeScalar(first)))
             }
-            // Collect remaining UTF-8 continuation bytes if present.
             var bytes: [UInt8] = [first]
             let expected: Int
             if first & 0xE0 == 0xC0 { expected = 2 }
@@ -156,7 +223,7 @@ public final class TerminalController {
             else { return nil }
 
             for _ in 1..<expected {
-                if let next = readByte(timeoutMs: 20) {
+                if let next = readByte(timeoutMs: 20, breakOnResize: false) {
                     bytes.append(next)
                 }
             }
@@ -166,24 +233,25 @@ public final class TerminalController {
     }
 
     private func parseEscapeSequence() -> KeyEvent {
-        guard let second = readByte(timeoutMs: 35) else {
+        guard let second = readByte(timeoutMs: 35, breakOnResize: false) else {
             return .escape
         }
         guard second == 0x5B || second == 0x4F else {
             return .escape
         }
-        guard let third = readByte(timeoutMs: 35) else {
+        guard let third = readByte(timeoutMs: 35, breakOnResize: false) else {
             return .escape
         }
 
         switch third {
         case 0x41: return .up       // ESC [ A
         case 0x42: return .down     // ESC [ B
+        case 0x43: return .right    // ESC [ C
+        case 0x44: return .left     // ESC [ D
         case 0x48: return .home     // ESC [ H
         case 0x46: return .end      // ESC [ F
         case 0x31, 0x34, 0x35, 0x36:
-            // Extended CSI sequence ending in '~' (e.g. PageUp ESC [ 5 ~).
-            let fourth = readByte(timeoutMs: 35)
+            let fourth = readByte(timeoutMs: 35, breakOnResize: false)
             if fourth == 0x7E {
                 switch third {
                 case 0x31: return .home
@@ -199,12 +267,18 @@ public final class TerminalController {
         }
     }
 
-    private func readByte(timeoutMs: Int32) -> UInt8? {
+    private func readByte(timeoutMs: Int32, breakOnResize: Bool) -> UInt8? {
         var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
         while true {
+            if breakOnResize && gResizeFlag != 0 {
+                return nil
+            }
             let ready = poll(&pfd, 1, timeoutMs)
             if ready < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR {
+                    if breakOnResize && gResizeFlag != 0 { return nil }
+                    continue
+                }
                 return nil
             }
             if ready == 0 {
@@ -215,7 +289,10 @@ public final class TerminalController {
             if n == 1 {
                 return byte
             }
-            if n < 0 && errno == EINTR { continue }
+            if n < 0 && errno == EINTR {
+                if breakOnResize && gResizeFlag != 0 { return nil }
+                continue
+            }
             return nil
         }
     }

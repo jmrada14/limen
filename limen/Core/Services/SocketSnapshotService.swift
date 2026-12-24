@@ -39,36 +39,72 @@ struct SocketRecord: Sendable {
     let userId: UInt32?
 }
 
-/// Thread-safe, short-TTL cached socket scanner shared across providers.
+/// Thread-safe, short-TTL single-flight cached socket scanner shared across providers.
 public final class SocketSnapshotService: @unchecked Sendable {
     public static let shared = SocketSnapshotService()
 
     private let lock = NSLock()
     private let ttl: TimeInterval
+    private let customScanner: (@Sendable () throws -> [SocketRecord])?
     private var cachedSnapshot: SocketSnapshot?
+    private var generation: UInt64 = 0
+    private var inFlight: (generation: UInt64, task: Task<SocketSnapshot, Error>)?
 
     public init(ttl: TimeInterval = 0.30) {
         self.ttl = ttl
+        self.customScanner = nil
     }
 
-    /// Clear the cached snapshot so the next call performs a fresh system scan.
+    init(ttl: TimeInterval = 0.30, customScanner: (@Sendable () throws -> [SocketRecord])?) {
+        self.ttl = ttl
+        self.customScanner = customScanner
+    }
+
+    /// Clear the cached snapshot and drop any in-flight scan so the next call refreshes.
     public func invalidate() {
         lock.lock()
+        generation &+= 1
         cachedSnapshot = nil
+        inFlight = nil
         lock.unlock()
     }
 
-    /// Return a socket snapshot, reusing the cached value if within TTL.
+    /// Return a socket snapshot synchronously, reusing the cached value if within TTL.
     public func snapshot(forceRefresh: Bool = false) throws -> SocketSnapshot {
-        if !forceRefresh {
-            if let cached = readValidCache() {
-                return cached
-            }
+        if !forceRefresh, let cached = readValidCache() {
+            return cached
         }
 
+        let gen = currentGeneration(bumpIfForce: forceRefresh)
         let fresh = try captureFreshSnapshot()
-        writeCache(fresh)
+        finishSnapshotTask(generation: gen, snapshot: fresh)
         return fresh
+    }
+
+    /// Return a socket snapshot asynchronously with single-flight coalescing so concurrent
+    /// cold-cache callers share a single underlying scan.
+    public func snapshotAsync(forceRefresh: Bool = false) async throws -> SocketSnapshot {
+        switch acquireSnapshotTask(forceRefresh: forceRefresh) {
+        case .cached(let snapshot):
+            return snapshot
+        case .existing(let task):
+            return try await task.value
+        case .created(let gen, let task):
+            do {
+                let fresh = try await task.value
+                finishSnapshotTask(generation: gen, snapshot: fresh)
+                return fresh
+            } catch {
+                failSnapshotTask(generation: gen)
+                throw error
+            }
+        }
+    }
+
+    private enum SnapshotAcquisition {
+        case cached(SocketSnapshot)
+        case existing(Task<SocketSnapshot, Error>)
+        case created(generation: UInt64, task: Task<SocketSnapshot, Error>)
     }
 
     private func readValidCache() -> SocketSnapshot? {
@@ -81,25 +117,80 @@ public final class SocketSnapshotService: @unchecked Sendable {
         return nil
     }
 
-    private func writeCache(_ snapshot: SocketSnapshot) {
+    private func currentGeneration(bumpIfForce: Bool) -> UInt64 {
         lock.lock()
+        defer { lock.unlock() }
+        if bumpIfForce {
+            generation &+= 1
+            inFlight = nil
+        }
+        return generation
+    }
+
+    private func acquireSnapshotTask(forceRefresh: Bool) -> SnapshotAcquisition {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !forceRefresh {
+            if let cached = cachedSnapshot, Date().timeIntervalSince(cached.timestamp) <= ttl {
+                return .cached(cached)
+            }
+            if let active = inFlight, active.generation == generation {
+                return .existing(active.task)
+            }
+        } else {
+            generation &+= 1
+            inFlight = nil
+        }
+
+        let gen = generation
+        let task = Task.detached(priority: .userInitiated) {
+            try self.captureFreshSnapshot()
+        }
+        inFlight = (gen, task)
+        return .created(generation: gen, task: task)
+    }
+
+    private func finishSnapshotTask(generation gen: UInt64, snapshot: SocketSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == gen else { return }
         cachedSnapshot = snapshot
-        lock.unlock()
+        if inFlight?.generation == gen {
+            inFlight = nil
+        }
+    }
+
+    private func failSnapshotTask(generation gen: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if inFlight?.generation == gen {
+            inFlight = nil
+        }
     }
 
     private func captureFreshSnapshot() throws -> SocketSnapshot {
-        #if os(macOS)
-        let records = try fetchUsingLsof(path: "/usr/sbin/lsof")
-        #elseif os(Linux)
         let records: [SocketRecord]
-        if FileManager.default.fileExists(atPath: "/proc/net/tcp") {
-            records = fetchUsingLinuxProcfs()
+        if let customScanner {
+            records = try customScanner()
         } else {
-            records = (try? fetchUsingLsof(path: "/usr/bin/lsof")) ?? []
+            #if os(macOS)
+            let native = fetchUsingDarwinLibproc()
+            if !native.isEmpty {
+                records = native
+            } else {
+                records = (try? fetchUsingLsof(path: "/usr/sbin/lsof")) ?? []
+            }
+            #elseif os(Linux)
+            if FileManager.default.fileExists(atPath: "/proc/net/tcp") {
+                records = fetchUsingLinuxProcfs()
+            } else {
+                records = (try? fetchUsingLsof(path: "/usr/bin/lsof")) ?? []
+            }
+            #else
+            records = []
+            #endif
         }
-        #else
-        let records: [SocketRecord] = []
-        #endif
 
         let connections = records.map(\.connection)
         let aggregated = Self.aggregatePorts(from: records)
@@ -605,6 +696,192 @@ public final class SocketSnapshotService: @unchecked Sendable {
         case "09": return .lastAck
         case "0A": return .listen
         case "0B": return .closing
+        default: return .unknown
+        }
+    }
+    #endif
+
+    // MARK: - macOS Zero-Subprocess `libproc` Scanner
+
+    #if os(macOS)
+    private func fetchUsingDarwinLibproc() -> [SocketRecord] {
+        let initialBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard initialBytes > 0 else { return [] }
+
+        let capacity = max(Int(initialBytes) / MemoryLayout<pid_t>.stride + 32, 64)
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let pidBytes = proc_listpids(
+            UInt32(PROC_ALL_PIDS),
+            0,
+            &pids,
+            Int32(pids.count * MemoryLayout<pid_t>.stride)
+        )
+        guard pidBytes > 0 else { return [] }
+        let pidCount = min(Int(pidBytes) / MemoryLayout<pid_t>.stride, pids.count)
+
+        var records: [SocketRecord] = []
+        records.reserveCapacity(64)
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+
+        for i in 0..<pidCount {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+
+            let neededBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard neededBytes >= Int32(fdStride) else { continue }
+
+            let fdCapacity = Int(neededBytes) / fdStride + 16
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCapacity)
+            let returnedBytes = fds.withUnsafeMutableBytes { buf in
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(buf.count))
+            }
+            guard returnedBytes >= Int32(fdStride) else { continue }
+
+            let fdCount = min(Int(returnedBytes) / fdStride, fdCapacity)
+            var seenHandles: Set<UInt64> = []
+            var resolvedMeta: (name: String?, uid: UInt32?)?
+
+            for f in 0..<fdCount {
+                let fd = fds[f]
+                guard fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+
+                var si = socket_fdinfo()
+                let readBytes = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &si, socketInfoSize)
+                guard readBytes == socketInfoSize else { continue }
+
+                let handle = si.psi.soi_so
+                if handle != 0 && !seenHandles.insert(handle).inserted {
+                    continue
+                }
+
+                let kind = si.psi.soi_kind
+                let ini: in_sockinfo
+                let isUDP: Bool
+                let state: NetworkConnection.ConnectionState
+
+                if kind == Int32(SOCKINFO_TCP) {
+                    let tcp = si.psi.soi_proto.pri_tcp
+                    ini = tcp.tcpsi_ini
+                    isUDP = false
+                    state = mapDarwinTCPState(tcp.tcpsi_state)
+                } else if kind == Int32(SOCKINFO_IN),
+                          si.psi.soi_protocol == IPPROTO_UDP || si.psi.soi_type == SOCK_DGRAM {
+                    ini = si.psi.soi_proto.pri_in
+                    isUDP = true
+                    let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
+                    state = remotePort > 0 ? .established : .none
+                } else {
+                    continue
+                }
+
+                let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
+                let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
+                guard localPort > 0 || remotePort > 0 else { continue }
+
+                let isIPv6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0 || si.psi.soi_family == AF_INET6
+                let proto: NetworkConnection.NetworkProtocol
+                if isUDP {
+                    proto = isIPv6 ? .udp6 : .udp
+                } else {
+                    proto = isIPv6 ? .tcp6 : .tcp
+                }
+
+                let localRaw = isIPv6 ? formatIPv6(ini.insi_laddr.ina_6) : formatIPv4(ini.insi_laddr.ina_46.i46a_addr4)
+                let remoteRaw = isIPv6 ? formatIPv6(ini.insi_faddr.ina_6) : formatIPv4(ini.insi_faddr.ina_46.i46a_addr4)
+                let localAddr = normalizeWildcard(localRaw)
+                let remoteAddr = remotePort == 0 ? normalizeWildcard(remoteRaw) : remoteRaw
+
+                if resolvedMeta == nil {
+                    resolvedMeta = resolveDarwinProcessMeta(pid: pid)
+                }
+
+                let conn = NetworkConnection(
+                    protocol: proto,
+                    localAddress: localAddr,
+                    localPort: localPort,
+                    remoteAddress: remoteAddr,
+                    remotePort: remotePort,
+                    state: state,
+                    pid: pid,
+                    processName: resolvedMeta?.name
+                )
+                records.append(SocketRecord(connection: conn, userId: resolvedMeta?.uid))
+            }
+        }
+
+        return records
+    }
+
+    private func resolveDarwinProcessMeta(pid: pid_t) -> (name: String?, uid: UInt32?) {
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let hasBsd = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize
+        let uid: UInt32? = hasBsd ? bsd.pbi_uid : nil
+
+        // Prefer executable basename from proc_pidpath for full untruncated names.
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+            let fullPath = String(cString: pathBuf)
+            let base = URL(fileURLWithPath: fullPath).lastPathComponent
+            if !base.isEmpty {
+                return (base, uid)
+            }
+        }
+
+        var nameBuf = [CChar](repeating: 0, count: Int(MAXCOMLEN) + 1)
+        if proc_name(pid, &nameBuf, UInt32(nameBuf.count)) > 0 {
+            let procName = String(cString: nameBuf)
+            if !procName.isEmpty {
+                return (procName, uid)
+            }
+        }
+
+        if hasBsd {
+            let fallback = withUnsafePointer(to: bsd.pbi_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
+                    String(cString: $0)
+                }
+            }
+            if !fallback.isEmpty {
+                return (fallback, uid)
+            }
+        }
+
+        return (nil, uid)
+    }
+
+    private func formatIPv4(_ addr: in_addr) -> String {
+        var copy = addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &copy, &buf, socklen_t(buf.count)) != nil else { return "*" }
+        return String(cString: buf)
+    }
+
+    private func formatIPv6(_ addr: in6_addr) -> String {
+        var copy = addr
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &copy, &buf, socklen_t(buf.count)) != nil else { return "*" }
+        return String(cString: buf)
+    }
+
+    private func normalizeWildcard(_ address: String) -> String {
+        (address.isEmpty || address == "0.0.0.0" || address == "::") ? "*" : address
+    }
+
+    private func mapDarwinTCPState(_ state: Int32) -> NetworkConnection.ConnectionState {
+        switch state {
+        case Int32(TSI_S_CLOSED): return .closed
+        case Int32(TSI_S_LISTEN): return .listen
+        case Int32(TSI_S_SYN_SENT): return .synSent
+        case Int32(TSI_S_SYN_RECEIVED): return .synReceived
+        case Int32(TSI_S_ESTABLISHED): return .established
+        case Int32(TSI_S__CLOSE_WAIT): return .closeWait
+        case Int32(TSI_S_FIN_WAIT_1): return .finWait1
+        case Int32(TSI_S_CLOSING): return .closing
+        case Int32(TSI_S_LAST_ACK): return .lastAck
+        case Int32(TSI_S_FIN_WAIT_2): return .finWait2
+        case Int32(TSI_S_TIME_WAIT): return .timeWait
         default: return .unknown
         }
     }

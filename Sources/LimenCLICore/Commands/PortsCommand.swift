@@ -214,6 +214,9 @@ public struct PortsCloseCommand: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Force close with SIGKILL (-9).")
     var force: Bool = false
 
+    @Flag(name: .shortAndLong, help: "Send SIGTERM first, then escalate to SIGKILL (-9) if the process does not exit within the grace timeout.")
+    var escalate: Bool = false
+
     @Flag(name: .shortAndLong, help: "Skip confirmation prompt.")
     var yes: Bool = false
 
@@ -231,7 +234,9 @@ public struct PortsCloseCommand: AsyncParsableCommand {
 
         let result: BulkCloseResult
         if allNonCritical {
-            let closable = try await core.getClosablePorts()
+            let closable = try await core.getDetailedPorts(listeningOnly: true).filter {
+                $0.safetyLevel != .critical && $0.safetyLevel != .system
+            }
             if closable.isEmpty {
                 if json {
                     try JSONOutput.printJSON(BulkCloseResult(results: []))
@@ -241,13 +246,13 @@ public struct PortsCloseCommand: AsyncParsableCommand {
                 return
             }
             if !yes && !json {
-                let list = closable.map { "\($0.number)/\($0.protocol.rawValue)" }.joined(separator: ", ")
+                let list = closable.map { "\($0.number)/\($0.proto.rawValue)" }.joined(separator: ", ")
                 guard SharedHelpers.promptConfirmation("Close \(closable.count) non-critical port(s) [\(list)]?") else {
                     print("Cancelled.")
                     return
                 }
             }
-            result = await core.closeAllNonCriticalPorts(forceQuit: force)
+            result = await core.closeDetailedPorts(closable, forceQuit: force, allowSystem: false, escalate: escalate)
         } else {
             guard !ports.isEmpty else {
                 throw ValidationError("Specify one or more port numbers, or pass --all-non-critical.")
@@ -265,7 +270,7 @@ public struct PortsCloseCommand: AsyncParsableCommand {
                 } else {
                     print(style.yellow("No matching active ports found."))
                 }
-                return
+                throw ExitCode.failure
             }
             let hasSystem = targets.contains { $0.safetyLevel == .system }
             if !yes && !json {
@@ -276,13 +281,28 @@ public struct PortsCloseCommand: AsyncParsableCommand {
                     return
                 }
             }
-            result = await core.closeSelectedPorts(targets.map(\.port), forceQuit: force, allowSystem: yes || hasSystem)
+            result = await core.closeDetailedPorts(
+                targets,
+                forceQuit: force,
+                allowSystem: yes || hasSystem,
+                escalate: escalate
+            )
         }
 
         if json {
             try JSONOutput.printJSON(result)
         } else {
             SharedHelpers.printBulkCloseSummary(result, forceKill: force, style: style)
+        }
+
+        if allNonCritical {
+            if result.failed > 0 {
+                throw ExitCode.failure
+            }
+        } else {
+            if result.failed > 0 || result.skippedCritical > 0 || (result.totalAttempted > 0 && result.succeeded == 0) {
+                throw ExitCode.failure
+            }
         }
     }
 }

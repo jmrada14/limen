@@ -36,6 +36,9 @@ public struct KillPortCommand: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Use SIGKILL (-9) instead of SIGTERM (-15).")
     var force: Bool = false
 
+    @Flag(name: .shortAndLong, help: "Send SIGTERM first, then escalate to SIGKILL (-9) if the process does not exit within the grace timeout.")
+    var escalate: Bool = false
+
     @Flag(name: .shortAndLong, help: "Skip confirmation prompts for direct termination or system ports.")
     var yes: Bool = false
 
@@ -77,7 +80,7 @@ public struct KillPortCommand: AsyncParsableCommand {
                 } else {
                     print(style.yellow("No active processes found on port(s): \(ports.map(String.init).joined(separator: ", "))."))
                 }
-                return
+                throw ExitCode.failure
             }
 
             let hasSystem = targets.contains { $0.safetyLevel == .system }
@@ -85,23 +88,28 @@ public struct KillPortCommand: AsyncParsableCommand {
                 let targetSummary = targets.map { "\($0.number)/\($0.proto.rawValue) (\($0.processName ?? "unknown"), PID \($0.pid.map(String.init) ?? "?"))" }
                     .joined(separator: ", ")
                 let warning = hasSystem ? " [INCLUDES SYSTEM PORT]" : ""
-                let sigLabel = force ? "SIGKILL" : "SIGTERM"
+                let sigLabel = force ? "SIGKILL" : (escalate ? "SIGTERM→KILL" : "SIGTERM")
                 guard SharedHelpers.promptConfirmation("Terminate\(warning) with \(sigLabel): \(targetSummary)?") else {
                     print("Cancelled.")
                     return
                 }
             }
 
-            let result = await core.closeSelectedPorts(
-                targets.map(\.port),
+            let result = await core.closeDetailedPorts(
+                targets,
                 forceQuit: force,
-                allowSystem: yes || hasSystem
+                allowSystem: yes || hasSystem,
+                escalate: escalate
             )
 
             if json {
                 try JSONOutput.printJSON(result)
             } else {
                 SharedHelpers.printBulkCloseSummary(result, forceKill: force, style: style)
+            }
+
+            if result.failed > 0 || result.skippedCritical > 0 || (result.totalAttempted > 0 && result.succeeded == 0) {
+                throw ExitCode.failure
             }
             return
         }
@@ -126,6 +134,7 @@ public struct KillPortCommand: AsyncParsableCommand {
             items: initialItems,
             filterQuery: filter ?? "",
             forceKill: force,
+            escalateToKill: escalate,
             listeningOnly: listeningOnly,
             skipConfirmation: yes
         )
@@ -136,18 +145,22 @@ public struct KillPortCommand: AsyncParsableCommand {
         switch outcome {
         case .cancelled:
             return
-        case .execute(let selected, let forceKill):
+        case .execute(let selected, let forceKill, let shouldEscalate):
             guard !selected.isEmpty else { return }
             let allowSystem = selected.contains { $0.safetyLevel == .system }
-            let result = await core.closeSelectedPorts(
-                selected.map(\.port),
+            let result = await core.closeDetailedPorts(
+                selected,
                 forceQuit: forceKill,
-                allowSystem: allowSystem
+                allowSystem: allowSystem,
+                escalate: shouldEscalate
             )
             if json {
                 try JSONOutput.printJSON(result)
             } else {
                 SharedHelpers.printBulkCloseSummary(result, forceKill: forceKill, style: style)
+            }
+            if result.failed > 0 || result.skippedCritical > 0 || (result.totalAttempted > 0 && result.succeeded == 0) {
+                throw ExitCode.failure
             }
         }
     }

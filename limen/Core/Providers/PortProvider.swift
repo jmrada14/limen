@@ -31,15 +31,11 @@ public final class PortProvider: PortProviding, @unchecked Sendable {
     // MARK: - PortProviding
 
     public func listPorts() async throws -> [Port] {
-        try await Task.detached(priority: .userInitiated) {
-            try self.socketService.snapshot().allPorts
-        }.value
+        try await socketService.snapshotAsync().allPorts
     }
 
     public func listListeningPorts() async throws -> [Port] {
-        try await Task.detached(priority: .userInitiated) {
-            try self.socketService.snapshot().listeningPorts
-        }.value
+        try await socketService.snapshotAsync().listeningPorts
     }
 
     public func getPorts(forPid pid: Int32) async throws -> [Port] {
@@ -123,6 +119,22 @@ public final class PortProvider: PortProviding, @unchecked Sendable {
     }
 
     public func executeConfirmedClose(port: UInt16, protocol proto: Port.PortProtocol, forceQuit: Bool) async -> PortCloseResult {
+        await executeConfirmedClose(
+            port: port,
+            protocol: proto,
+            forceQuit: forceQuit,
+            escalate: false,
+            graceTimeoutMs: 800
+        )
+    }
+
+    public func executeConfirmedClose(
+        port: UInt16,
+        protocol proto: Port.PortProtocol,
+        forceQuit: Bool,
+        escalate: Bool,
+        graceTimeoutMs: Int = 800
+    ) async -> PortCloseResult {
         guard let portInfo = try? await getPortInfo(port: port, protocol: proto) else {
             return .portNotInUse
         }
@@ -143,12 +155,16 @@ public final class PortProvider: PortProviding, @unchecked Sendable {
             return .blocked(reason: "Critical system port - close blocked for safety")
         }
 
-        let signal = forceQuit ? SIGKILL : SIGTERM
-        let killResult = await processProvider.executeConfirmedKill(pid: pid, signal: signal)
+        let killResult = await processProvider.terminateAndVerify(
+            pid: pid,
+            forceQuit: forceQuit,
+            expectedStartTime: process?.startTime,
+            escalate: escalate,
+            graceTimeoutMs: graceTimeoutMs
+        )
 
         let closeResult = convertKillResult(killResult, portInfo: portInfo)
         if case .success = closeResult {
-            _ = await processProvider.waitForExit(pid: pid, timeoutMs: 250)
             socketService.invalidate()
         }
         return closeResult
@@ -171,19 +187,73 @@ public final class PortProvider: PortProviding, @unchecked Sendable {
         return await closePorts(allPorts, forceQuit: forceQuit, allowSystem: false)
     }
 
-    /// Close a specific list of selected ports, deduplicating termination signals by PID.
-    public func closePorts(_ portsToClose: [Port], forceQuit: Bool, allowSystem: Bool = false) async -> BulkCloseResult {
+    /// Close a specific list of selected ports, deduplicating process lookups and
+    /// termination signals by PID, verifying exit, and optionally escalating to SIGKILL.
+    public func closePorts(
+        _ portsToClose: [Port],
+        forceQuit: Bool,
+        allowSystem: Bool = false,
+        escalate: Bool = false,
+        graceTimeoutMs: Int = 800,
+        knownProcesses: [Int32: Process] = [:]
+    ) async -> BulkCloseResult {
+        var processCache: [Int32: Process] = knownProcesses
         var pidResults: [Int32: PortCloseResult] = [:]
         var results: [BulkCloseResult.PortCloseResultItem] = []
         results.reserveCapacity(portsToClose.count)
 
-        let signal = forceQuit ? SIGKILL : SIGTERM
         var invalidated = false
 
         for port in portsToClose {
+            // Fast path: reuse cached process and previous outcome for duplicate PIDs.
+            if let pid = port.pid, let existingResult = pidResults[pid] {
+                let cachedProc = processCache[pid]
+                let level = PortSafety.classify(
+                    port: port.number,
+                    processName: cachedProc?.name ?? port.processName,
+                    processPid: pid,
+                    processUserId: cachedProc?.userId ?? port.userId
+                )
+                if level == .critical {
+                    results.append(BulkCloseResult.PortCloseResultItem(
+                        port: port.number,
+                        protocol: port.protocol,
+                        processName: cachedProc?.name ?? port.processName,
+                        result: .blocked(reason: "Critical system port"),
+                        safetyLevel: level
+                    ))
+                    continue
+                }
+                if level == .system && !allowSystem {
+                    results.append(BulkCloseResult.PortCloseResultItem(
+                        port: port.number,
+                        protocol: port.protocol,
+                        processName: cachedProc?.name ?? port.processName,
+                        result: .blocked(reason: "System port - requires individual confirmation"),
+                        safetyLevel: level
+                    ))
+                    continue
+                }
+                results.append(BulkCloseResult.PortCloseResultItem(
+                    port: port.number,
+                    protocol: port.protocol,
+                    processName: cachedProc?.name ?? port.processName,
+                    result: existingResult,
+                    safetyLevel: level
+                ))
+                continue
+            }
+
             let process: Process?
             if let pid = port.pid {
-                process = try? await processProvider.getProcess(pid: pid)
+                if let cached = processCache[pid] {
+                    process = cached
+                } else if let fetched = try? await processProvider.getProcess(pid: pid) {
+                    processCache[pid] = fetched
+                    process = fetched
+                } else {
+                    process = nil
+                }
             } else {
                 process = nil
             }
@@ -228,23 +298,17 @@ public final class PortProvider: PortProviding, @unchecked Sendable {
                 continue
             }
 
-            if let existingResult = pidResults[pid] {
-                results.append(BulkCloseResult.PortCloseResultItem(
-                    port: port.number,
-                    protocol: port.protocol,
-                    processName: process?.name ?? port.processName,
-                    result: existingResult,
-                    safetyLevel: level
-                ))
-                continue
-            }
-
-            let killResult = await processProvider.executeConfirmedKill(pid: pid, signal: signal)
+            let killResult = await processProvider.terminateAndVerify(
+                pid: pid,
+                forceQuit: forceQuit,
+                expectedStartTime: process?.startTime,
+                escalate: escalate,
+                graceTimeoutMs: graceTimeoutMs
+            )
             let closeResult = convertKillResult(killResult, portInfo: port)
             pidResults[pid] = closeResult
 
             if case .success = closeResult {
-                _ = await processProvider.waitForExit(pid: pid, timeoutMs: 250)
                 invalidated = true
             }
 

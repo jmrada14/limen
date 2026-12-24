@@ -23,6 +23,7 @@ public struct KillPortState: Sendable {
     public var scrollOffset: Int
     public var selectedKeys: Set<String>
     public var forceKill: Bool
+    public var escalateToKill: Bool
     public var listeningOnly: Bool
     public var skipConfirmation: Bool
     public var pendingSystemConfirmation: Bool
@@ -32,6 +33,7 @@ public struct KillPortState: Sendable {
         items: [DetailedPort],
         filterQuery: String = "",
         forceKill: Bool = false,
+        escalateToKill: Bool = false,
         listeningOnly: Bool = true,
         skipConfirmation: Bool = false
     ) {
@@ -42,6 +44,7 @@ public struct KillPortState: Sendable {
         self.scrollOffset = 0
         self.selectedKeys = []
         self.forceKill = forceKill
+        self.escalateToKill = escalateToKill
         self.listeningOnly = listeningOnly
         self.skipConfirmation = skipConfirmation
         self.pendingSystemConfirmation = false
@@ -91,6 +94,10 @@ public struct KillPortState: Sendable {
 
     public mutating func handleKey(_ key: KeyEvent, viewportRows: Int) -> KillPortAction {
         let safeViewport = max(1, viewportRows)
+
+        if key == .resize {
+            return .none
+        }
 
         // System-port confirmation modal state.
         if pendingSystemConfirmation {
@@ -225,6 +232,13 @@ public struct KillPortState: Sendable {
             statusMessage = forceKill
                 ? "Signal switched to SIGKILL (-9) — force termination."
                 : "Signal switched to SIGTERM (-15) — graceful termination."
+            return .none
+
+        case .char("e"), .char("E"):
+            escalateToKill.toggle()
+            statusMessage = escalateToKill
+                ? "Auto-escalation enabled (SIGTERM → SIGKILL after grace timeout)."
+                : "Auto-escalation disabled (SIGTERM only)."
             return .none
 
         case .char("l"), .char("L"):
