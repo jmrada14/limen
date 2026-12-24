@@ -2,23 +2,68 @@
 //  ProcessProvider.swift
 //  limen
 //
-//  Implementation of process monitoring using macOS libproc APIs.
+//  Cross-platform implementation of process monitoring using libproc on macOS
+//  and /proc on Linux, with metadata caching and real delta CPU% calculation.
 //
 
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
-// Constants not exposed in Swift
+#if os(macOS)
+// Constants not exposed directly in Swift
 private let PROC_PIDPATHINFO_MAXSIZE: Int = 4096
+#endif
 
-/// macOS implementation of ProcessProviding using libproc
+private struct ProcCacheKey: Hashable {
+    let pid: Int32
+    let startToken: UInt64
+}
+
+private struct StaticProcMeta {
+    let name: String
+    let path: String?
+    let command: String?
+}
+
+private struct CpuSample {
+    let cpuNanoseconds: UInt64
+    let uptimeSeconds: TimeInterval
+}
+
+/// Cross-platform implementation of ProcessProviding
 public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var userCache: [UInt32: String] = [:]
-    private var totalMemory: UInt64 = 0
+    private var staticMetaCache: [ProcCacheKey: StaticProcMeta] = [:]
+    private var cpuSampleCache: [ProcCacheKey: CpuSample] = [:]
+    private let totalMemory: UInt64
+    #if os(macOS)
+    private let machTimebaseNumer: UInt64
+    private let machTimebaseDenom: UInt64
+    #elseif os(Linux)
+    private let clockTicksPerSecond: UInt64
+    private let pageSizeBytes: UInt64
+    private let bootTimeSeconds: TimeInterval
+    #endif
 
     public init() {
         self.totalMemory = Self.getPhysicalMemory()
+        #if os(macOS)
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        self.machTimebaseNumer = info.numer == 0 ? 1 : UInt64(info.numer)
+        self.machTimebaseDenom = info.denom == 0 ? 1 : UInt64(info.denom)
+        #elseif os(Linux)
+        let ticks = sysconf(Int32(_SC_CLK_TCK))
+        self.clockTicksPerSecond = ticks > 0 ? UInt64(ticks) : 100
+        let pageSize = sysconf(Int32(_SC_PAGESIZE))
+        self.pageSizeBytes = pageSize > 0 ? UInt64(pageSize) : 4096
+        self.bootTimeSeconds = Self.readLinuxBootTime()
+        #endif
     }
 
     // MARK: - ProcessProviding
@@ -54,22 +99,35 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
         return buildProcessTree(from: allProcesses)
     }
 
+    /// Wait up to `timeoutMs` for a PID to exit after receiving a termination signal.
+    public func waitForExit(pid: Int32, timeoutMs: Int = 300) async -> Bool {
+        guard pid > 1 else { return false }
+        let stepNs: UInt64 = 30_000_000  // 30ms
+        let maxSteps = max(1, timeoutMs / 30)
+        for _ in 0..<maxSteps {
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                return true
+            }
+            if (try? fetchProcess(pid: pid))?.status == .zombie {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: stepNs)
+        }
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            return true
+        }
+        return (try? fetchProcess(pid: pid))?.status == .zombie
+    }
+
     // MARK: - Process Control (Kill)
 
     public func terminateProcess(pid: Int32, force: Bool = false) async -> KillResult {
-        // First validate the kill
         let validation = await validateKill(pid: pid, force: force)
 
         switch validation {
-        case .blocked:
-            return validation
-        case .requiresConfirmation:
-            // Return confirmation requirement - caller must confirm before proceeding
-            return validation
-        case .accessDenied, .processNotFound, .failed:
+        case .blocked, .requiresConfirmation, .accessDenied, .processNotFound, .failed:
             return validation
         case .success:
-            // Proceed with kill
             break
         }
 
@@ -77,16 +135,10 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     }
 
     public func forceQuitProcess(pid: Int32) async -> KillResult {
-        // Validate with force flag
         let validation = await validateKill(pid: pid, force: true)
 
         switch validation {
-        case .blocked:
-            return validation
-        case .requiresConfirmation:
-            // Return confirmation requirement
-            return validation
-        case .accessDenied, .processNotFound, .failed:
+        case .blocked, .requiresConfirmation, .accessDenied, .processNotFound, .failed:
             return validation
         case .success:
             break
@@ -96,12 +148,10 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     }
 
     public func validateKill(pid: Int32, force: Bool = false) async -> KillResult {
-        // Get process info
         guard let process = try? await getProcess(pid: pid) else {
             return .processNotFound
         }
 
-        // Check if we have permission (can we send signal 0?)
         if kill(pid, 0) != 0 {
             let err = errno
             if err == EPERM {
@@ -111,7 +161,6 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
             }
         }
 
-        // Use ProcessSafety to validate
         return ProcessSafety.validateKill(
             name: process.name,
             pid: pid,
@@ -122,7 +171,6 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
 
     /// Execute a confirmed kill - only call after confirmation received
     public func executeConfirmedKill(pid: Int32, signal: Int32 = SIGTERM) async -> KillResult {
-        // Re-check that this isn't a critical process (safety net)
         if let process = try? await getProcess(pid: pid) {
             let level = ProcessSafety.classify(name: process.name, pid: pid, userId: process.userId)
             if level == .critical {
@@ -134,7 +182,6 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     }
 
     private func performKill(pid: Int32, signal: Int32) async -> KillResult {
-        // Final safety check - never kill PID 0 or 1
         guard pid > 1 else {
             return .blocked(reason: "Cannot kill system process with PID \(pid)")
         }
@@ -156,94 +203,175 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
         }
     }
 
-    // MARK: - Private Implementation
+    // MARK: - Shared Cache Helpers
 
-    private func fetchAllProcesses() throws -> [Process] {
-        // Get number of processes
-        var numberOfProcesses = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard numberOfProcesses > 0 else {
-            return []
-        }
+    private func cachedMeta(for key: ProcCacheKey) -> StaticProcMeta? {
+        lock.lock()
+        defer { lock.unlock() }
+        return staticMetaCache[key]
+    }
 
-        // Allocate buffer for PIDs
-        let pidBufferSize = Int(numberOfProcesses) * MemoryLayout<Int32>.size
-        var pids = [Int32](repeating: 0, count: Int(numberOfProcesses))
+    private func storeMeta(_ meta: StaticProcMeta, for key: ProcCacheKey) {
+        lock.lock()
+        staticMetaCache[key] = meta
+        lock.unlock()
+    }
 
-        // Get all PIDs
-        numberOfProcesses = pids.withUnsafeMutableBufferPointer { buffer in
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(pidBufferSize))
-        }
+    private func computeCpuPercent(
+        for key: ProcCacheKey,
+        totalCpuNanoseconds: UInt64,
+        uptimeNow: TimeInterval,
+        startTime: Date?
+    ) -> Double {
+        let previous: CpuSample?
+        lock.lock()
+        previous = cpuSampleCache[key]
+        cpuSampleCache[key] = CpuSample(cpuNanoseconds: totalCpuNanoseconds, uptimeSeconds: uptimeNow)
+        lock.unlock()
 
-        let count = Int(numberOfProcesses) / MemoryLayout<Int32>.size
-        var processes: [Process] = []
-        processes.reserveCapacity(count)
-
-        for i in 0..<count {
-            let pid = pids[i]
-            if pid > 0, let process = try? fetchProcess(pid: pid) {
-                processes.append(process)
+        if let prev = previous {
+            let deltaWall = uptimeNow - prev.uptimeSeconds
+            if deltaWall >= 0.005 && deltaWall <= 30.0 && totalCpuNanoseconds >= prev.cpuNanoseconds {
+                let deltaCpuSec = Double(totalCpuNanoseconds - prev.cpuNanoseconds) / 1_000_000_000.0
+                return max(0, (deltaCpuSec / deltaWall) * 100.0)
             }
         }
 
+        // Cold-start fallback: lifetime average CPU% since process start.
+        let totalCpuSec = Double(totalCpuNanoseconds) / 1_000_000_000.0
+        if let start = startTime {
+            let ageSec = max(Date().timeIntervalSince(start), 0.1)
+            return max(0, (totalCpuSec / ageSec) * 100.0)
+        }
+        return 0
+    }
+
+    private func pruneCaches(keeping activeKeys: Set<ProcCacheKey>) {
+        lock.lock()
+        staticMetaCache = staticMetaCache.filter { activeKeys.contains($0.key) }
+        cpuSampleCache = cpuSampleCache.filter { activeKeys.contains($0.key) }
+        lock.unlock()
+    }
+
+    private func getUsername(uid: UInt32) -> String {
+        lock.lock()
+        if let cached = userCache[uid] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let username: String
+        if let passwd = getpwuid(uid) {
+            username = String(cString: passwd.pointee.pw_name)
+        } else {
+            username = "\(uid)"
+        }
+
+        lock.lock()
+        userCache[uid] = username
+        lock.unlock()
+        return username
+    }
+
+    // MARK: - macOS Implementation (libproc)
+
+    #if os(macOS)
+    private func fetchAllProcesses() throws -> [Process] {
+        var bytesNeeded = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard bytesNeeded > 0 else {
+            return []
+        }
+
+        let estimatedCount = max(Int(bytesNeeded) / MemoryLayout<Int32>.size + 32, 64)
+        var pids = [Int32](repeating: 0, count: estimatedCount)
+        let bufferBytes = Int32(pids.count * MemoryLayout<Int32>.size)
+
+        bytesNeeded = pids.withUnsafeMutableBufferPointer { buffer in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, bufferBytes)
+        }
+
+        let count = Int(bytesNeeded) / MemoryLayout<Int32>.size
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        var processes: [Process] = []
+        var activeKeys: Set<ProcCacheKey> = []
+        processes.reserveCapacity(count)
+        activeKeys.reserveCapacity(count)
+
+        for i in 0..<count {
+            let pid = pids[i]
+            if pid > 0, let (process, key) = try? fetchProcessWithKey(pid: pid, uptimeNow: uptimeNow) {
+                processes.append(process)
+                activeKeys.insert(key)
+            }
+        }
+
+        pruneCaches(keeping: activeKeys)
         return processes.sorted { $0.cpuUsage > $1.cpuUsage }
     }
 
     private func fetchProcess(pid: Int32) throws -> Process? {
-        // Get basic process info
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        return try fetchProcessWithKey(pid: pid, uptimeNow: uptimeNow)?.process
+    }
+
+    private func fetchProcessWithKey(pid: Int32, uptimeNow: TimeInterval) throws -> (process: Process, key: ProcCacheKey)? {
         var info = proc_bsdinfo()
         let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize)
-
-        guard result == infoSize else {
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize else {
             return nil
         }
 
-        // Get process name
-        let name = getProcessName(pid: pid, bsdInfo: info)
+        let key = ProcCacheKey(pid: pid, startToken: UInt64(info.pbi_start_tvsec))
+        let meta: StaticProcMeta
+        if let cached = cachedMeta(for: key) {
+            meta = cached
+        } else {
+            let resolved = StaticProcMeta(
+                name: getProcessName(pid: pid, bsdInfo: info),
+                path: getProcessPath(pid: pid),
+                command: getProcessCommand(pid: pid)
+            )
+            storeMeta(resolved, for: key)
+            meta = resolved
+        }
 
-        // Get process path
-        let path = getProcessPath(pid: pid)
-
-        // Get task info for CPU/memory
         var taskInfo = proc_taskinfo()
         let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
         let taskResult = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskInfoSize)
 
         let memoryBytes: UInt64
         let threadCount: Int32
-        let cpuUsage: Double
+        let totalCpuNs: UInt64
 
         if taskResult == taskInfoSize {
             memoryBytes = taskInfo.pti_resident_size
             threadCount = Int32(taskInfo.pti_threadnum)
-            // CPU usage calculation (simplified - would need sampling for accurate values)
-            let totalTime = taskInfo.pti_total_user + taskInfo.pti_total_system
-            cpuUsage = Double(totalTime) / 1_000_000_000.0  // Rough approximation
+            let totalTicks = taskInfo.pti_total_user &+ taskInfo.pti_total_system
+            totalCpuNs = (totalTicks / machTimebaseDenom) * machTimebaseNumer
+                + ((totalTicks % machTimebaseDenom) * machTimebaseNumer) / machTimebaseDenom
         } else {
             memoryBytes = 0
             threadCount = 0
-            cpuUsage = 0
+            totalCpuNs = 0
         }
 
+        let startTime = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec))
+        let cpuUsage = computeCpuPercent(
+            for: key,
+            totalCpuNanoseconds: totalCpuNs,
+            uptimeNow: uptimeNow,
+            startTime: startTime
+        )
         let memoryPercent = totalMemory > 0 ? (Double(memoryBytes) / Double(totalMemory)) * 100.0 : 0
-
-        // Get username
         let username = getUsername(uid: info.pbi_uid)
-
-        // Determine process status
         let status = mapProcessStatus(info.pbi_status)
 
-        // Get start time
-        let startTime = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec))
-
-        // Get command line
-        let command = getProcessCommand(pid: pid)
-
-        return Process(
+        let process = Process(
             id: pid,
             parentId: Int32(info.pbi_ppid),
-            name: name,
-            path: path,
+            name: meta.name,
+            path: meta.path,
             user: username,
             userId: info.pbi_uid,
             groupId: info.pbi_gid,
@@ -253,20 +381,17 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
             memoryPercent: memoryPercent,
             threadCount: threadCount,
             startTime: startTime,
-            command: command
+            command: meta.command
         )
+        return (process, key)
     }
 
     private func getProcessName(pid: Int32, bsdInfo: proc_bsdinfo) -> String {
-        // Try proc_name first
         var nameBuffer = [CChar](repeating: 0, count: Int(MAXCOMLEN) + 1)
         let nameLength = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
-
         if nameLength > 0 {
             return String(cString: nameBuffer)
         }
-
-        // Fallback to bsdinfo name
         return withUnsafePointer(to: bsdInfo.pbi_name) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { charPtr in
                 String(cString: charPtr)
@@ -277,7 +402,6 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     private func getProcessPath(pid: Int32) -> String? {
         var pathBuffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
         let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-
         guard pathLength > 0 else { return nil }
         return String(cString: pathBuffer)
     }
@@ -286,89 +410,242 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
 
-        // Get size needed
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else {
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
             return nil
         }
 
-        var buffer = [CChar](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else {
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
             return nil
         }
 
-        // Parse the buffer (first int32 is argc, then executable path, then args)
-        // This is a simplified version - full parsing is more complex
-        let data = Data(bytes: buffer, count: size)
-        guard data.count > MemoryLayout<Int32>.size else { return nil }
-
-        // Skip argc
+        let argc: Int32 = buffer.withUnsafeBytes { raw in
+            raw.loadUnaligned(as: Int32.self)
+        }
         var offset = MemoryLayout<Int32>.size
 
-        // Find end of executable path
-        while offset < data.count && data[offset] != 0 {
+        // Skip executable path.
+        while offset < size && buffer[offset] != 0 {
+            offset += 1
+        }
+        // Skip padding NUL bytes.
+        while offset < size && buffer[offset] == 0 {
             offset += 1
         }
 
-        // Skip null terminators
-        while offset < data.count && data[offset] == 0 {
-            offset += 1
-        }
-
-        // Collect arguments
+        // Decode UTF-8 argument slices cleanly up to argc (or first empty string).
+        let maxArgs = max(0, min(Int(argc), 64))
         var args: [String] = []
-        var currentArg = ""
+        args.reserveCapacity(maxArgs)
 
-        for i in offset..<data.count {
-            if data[i] == 0 {
-                if !currentArg.isEmpty {
-                    args.append(currentArg)
-                    currentArg = ""
-                }
-                // Stop at first double null or after collecting some args
-                if i + 1 < data.count && data[i + 1] == 0 {
-                    break
-                }
-            } else {
-                currentArg.append(Character(UnicodeScalar(data[i])))
+        while offset < size && args.count < maxArgs {
+            let start = offset
+            while offset < size && buffer[offset] != 0 {
+                offset += 1
             }
+            if offset > start {
+                args.append(String(decoding: buffer[start..<offset], as: UTF8.self))
+            } else {
+                break
+            }
+            offset += 1
         }
 
         return args.isEmpty ? nil : args.joined(separator: " ")
     }
 
-    private func getUsername(uid: UInt32) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let cached = userCache[uid] {
-            return cached
-        }
-
-        guard let passwd = getpwuid(uid) else {
-            return "\(uid)"
-        }
-
-        let username = String(cString: passwd.pointee.pw_name)
-        userCache[uid] = username
-        return username
-    }
-
     private func mapProcessStatus(_ status: UInt32) -> Process.ProcessStatus {
         switch status {
-        case UInt32(SIDL):
-            return .idle
-        case UInt32(SRUN):
-            return .running
-        case UInt32(SSLEEP):
-            return .sleeping
-        case UInt32(SSTOP):
-            return .stopped
-        case UInt32(SZOMB):
-            return .zombie
-        default:
-            return .unknown
+        case UInt32(SIDL): return .idle
+        case UInt32(SRUN): return .running
+        case UInt32(SSLEEP): return .sleeping
+        case UInt32(SSTOP): return .stopped
+        case UInt32(SZOMB): return .zombie
+        default: return .unknown
         }
     }
+
+    private static func getPhysicalMemory() -> UInt64 {
+        var size = MemoryLayout<UInt64>.size
+        var memory: UInt64 = 0
+        sysctlbyname("hw.memsize", &memory, &size, nil, 0)
+        return memory
+    }
+    #endif
+
+    // MARK: - Linux Implementation (/proc)
+
+    #if os(Linux)
+    private func fetchAllProcesses() throws -> [Process] {
+        guard let dir = opendir("/proc") else { return [] }
+        defer { closedir(dir) }
+
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        var processes: [Process] = []
+        var activeKeys: Set<ProcCacheKey> = []
+
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard let pid = Int32(name), pid > 0 else { continue }
+            if let (process, key) = try? fetchProcessWithKey(pid: pid, uptimeNow: uptimeNow) {
+                processes.append(process)
+                activeKeys.insert(key)
+            }
+        }
+
+        pruneCaches(keeping: activeKeys)
+        return processes.sorted { $0.cpuUsage > $1.cpuUsage }
+    }
+
+    private func fetchProcess(pid: Int32) throws -> Process? {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        return try fetchProcessWithKey(pid: pid, uptimeNow: uptimeNow)?.process
+    }
+
+    private func fetchProcessWithKey(pid: Int32, uptimeNow: TimeInterval) throws -> (process: Process, key: ProcCacheKey)? {
+        let procDir = "/proc/\(pid)"
+        guard let statContent = try? String(contentsOfFile: "\(procDir)/stat", encoding: .utf8),
+              let openParen = statContent.firstIndex(of: "("),
+              let closeParen = statContent.lastIndex(of: ")"),
+              openParen < closeParen else {
+            return nil
+        }
+
+        let comm = String(statContent[statContent.index(after: openParen)..<closeParen])
+        let afterParen = statContent[statContent.index(after: closeParen)...]
+        let fields = afterParen.split(separator: " ", omittingEmptySubsequences: true)
+        guard fields.count >= 22 else { return nil }
+
+        let stateChar = fields[0]
+        let ppid = Int32(fields[1]) ?? 0
+        let utimeTicks = UInt64(fields[11]) ?? 0
+        let stimeTicks = UInt64(fields[12]) ?? 0
+        let numThreads = Int32(fields[17]) ?? 0
+        let startTimeTicks = UInt64(fields[19]) ?? 0
+        let rssPages = UInt64(max(0, Int64(fields[21]) ?? 0))
+
+        var st = stat()
+        guard stat(procDir, &st) == 0 else { return nil }
+        let uid = st.st_uid
+        let gid = st.st_gid
+
+        let key = ProcCacheKey(pid: pid, startToken: startTimeTicks)
+        let meta: StaticProcMeta
+        if let cached = cachedMeta(for: key) {
+            meta = cached
+        } else {
+            let exePath = readLinuxSymlink("\(procDir)/exe")
+            let cmdline = readLinuxCmdline("\(procDir)/cmdline")
+            let resolved = StaticProcMeta(name: comm, path: exePath, command: cmdline)
+            storeMeta(resolved, for: key)
+            meta = resolved
+        }
+
+        let totalTicks = utimeTicks &+ stimeTicks
+        let totalCpuNs = (totalTicks / clockTicksPerSecond) * 1_000_000_000
+            + ((totalTicks % clockTicksPerSecond) * 1_000_000_000) / clockTicksPerSecond
+
+        let startTime: Date?
+        if bootTimeSeconds > 0 {
+            let startSec = bootTimeSeconds + (Double(startTimeTicks) / Double(clockTicksPerSecond))
+            startTime = Date(timeIntervalSince1970: startSec)
+        } else {
+            startTime = nil
+        }
+
+        let cpuUsage = computeCpuPercent(
+            for: key,
+            totalCpuNanoseconds: totalCpuNs,
+            uptimeNow: uptimeNow,
+            startTime: startTime
+        )
+        let memoryBytes = rssPages &* pageSizeBytes
+        let memoryPercent = totalMemory > 0 ? (Double(memoryBytes) / Double(totalMemory)) * 100.0 : 0
+        let username = getUsername(uid: uid)
+        let status = mapLinuxProcessStatus(stateChar)
+
+        let process = Process(
+            id: pid,
+            parentId: ppid,
+            name: meta.name,
+            path: meta.path,
+            user: username,
+            userId: uid,
+            groupId: gid,
+            status: status,
+            cpuUsage: cpuUsage,
+            memoryBytes: memoryBytes,
+            memoryPercent: memoryPercent,
+            threadCount: numThreads,
+            startTime: startTime,
+            command: meta.command
+        )
+        return (process, key)
+    }
+
+    private func readLinuxSymlink(_ path: String) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = readlink(path, &buf, buf.count - 1)
+        guard len > 0 else { return nil }
+        buf[len] = 0
+        return String(cString: buf)
+    }
+
+    private func readLinuxCmdline(_ path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else {
+            return nil
+        }
+        let parts = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private func mapLinuxProcessStatus(_ state: Substring) -> Process.ProcessStatus {
+        switch state.first {
+        case "R": return .running
+        case "S", "D": return .sleeping
+        case "I": return .idle
+        case "T", "t": return .stopped
+        case "Z": return .zombie
+        default: return .unknown
+        }
+    }
+
+    private static func getPhysicalMemory() -> UInt64 {
+        guard let content = try? String(contentsOfFile: "/proc/meminfo", encoding: .utf8) else {
+            return 0
+        }
+        for line in content.split(separator: "\n") {
+            if line.hasPrefix("MemTotal:") {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 2, let kb = UInt64(parts[1]) {
+                    return kb * 1024
+                }
+            }
+        }
+        return 0
+    }
+
+    private static func readLinuxBootTime() -> TimeInterval {
+        guard let content = try? String(contentsOfFile: "/proc/stat", encoding: .utf8) else {
+            return 0
+        }
+        for line in content.split(separator: "\n") {
+            if line.hasPrefix("btime ") {
+                let parts = line.split(separator: " ")
+                if parts.count >= 2, let btime = TimeInterval(parts[1]) {
+                    return btime
+                }
+            }
+        }
+        return 0
+    }
+    #endif
+
+    // MARK: - Process Tree
 
     private func buildProcessTree(from processes: [Process]) -> [ProcessTreeNode] {
         var processMap: [Int32: Process] = [:]
@@ -381,14 +658,11 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
 
         func buildNode(pid: Int32) -> ProcessTreeNode? {
             guard let process = processMap[pid] else { return nil }
-
             let childPids = childrenMap[pid] ?? []
             let childNodes = childPids.compactMap { buildNode(pid: $0) }
-
             return ProcessTreeNode(process: process, children: childNodes)
         }
 
-        // Find root processes (those whose parent is not in our list or is 0/1)
         let rootPids = processes.filter { process in
             process.parentId == 0 ||
             process.parentId == 1 ||
@@ -396,14 +670,5 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
         }.map { $0.id }
 
         return rootPids.compactMap { buildNode(pid: $0) }
-    }
-
-    // MARK: - System Info
-
-    private static func getPhysicalMemory() -> UInt64 {
-        var size = MemoryLayout<UInt64>.size
-        var memory: UInt64 = 0
-        sysctlbyname("hw.memsize", &memory, &size, nil, 0)
-        return memory
     }
 }

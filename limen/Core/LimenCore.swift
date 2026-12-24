@@ -7,7 +7,14 @@
 //
 
 import Foundation
+#if canImport(Combine)
 import Combine
+#endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Main entry point for Limen monitoring functionality
 /// Thread-safe and designed for concurrent access
@@ -36,11 +43,12 @@ public final class LimenCore: @unchecked Sendable {
         portProvider: PortProviding? = nil,
         anomalyConfig: AnomalyDetectionConfig? = nil
     ) {
+        let procProvider = (processProvider as? ProcessProvider) ?? ProcessProvider()
         let netProvider = (networkProvider as? NetworkProvider) ?? NetworkProvider()
 
-        self.processes = processProvider ?? ProcessProvider()
+        self.processes = processProvider ?? procProvider
         self.network = networkProvider ?? netProvider
-        self.ports = portProvider ?? PortProvider(networkProvider: netProvider)
+        self.ports = portProvider ?? PortProvider(networkProvider: netProvider, processProvider: procProvider)
         self.anomalyDetection = AnomalyDetectionService(config: anomalyConfig ?? AnomalyDetectionConfig())
     }
 
@@ -62,6 +70,50 @@ public final class LimenCore: @unchecked Sendable {
             networkStats: netStats,
             portSummary: portSummary
         )
+    }
+
+    /// Get detailed ports enriched with owning process info, safety level, and sibling ports.
+    public func getDetailedPorts(listeningOnly: Bool = true) async throws -> [DetailedPort] {
+        async let fetchedPorts: [Port] = listeningOnly ? ports.listListeningPorts() : ports.listPorts()
+        async let fetchedProcesses: [Process] = processes.listProcesses()
+
+        let (portList, processList) = try await (fetchedPorts, fetchedProcesses)
+        let processByPid = Dictionary(uniqueKeysWithValues: processList.map { ($0.id, $0) })
+
+        var portsByPid: [Int32: Set<UInt16>] = [:]
+        for port in portList {
+            if let pid = port.pid {
+                portsByPid[pid, default: []].insert(port.number)
+            }
+        }
+
+        return portList.map { port in
+            let proc = port.pid.flatMap { processByPid[$0] }
+            let siblings: [UInt16]
+            if let pid = port.pid, let set = portsByPid[pid] {
+                siblings = set.filter { $0 != port.number }.sorted()
+            } else {
+                siblings = []
+            }
+            return DetailedPort(
+                port: port,
+                process: proc,
+                siblingPorts: siblings
+            )
+        }
+    }
+
+    /// Perform a two-point process sample to report accurate real-time delta CPU%.
+    public func sampleTopProcesses(byMemory: Bool = false, limit: Int = 25, sampleDurationMs: Int = 100) async throws -> [Process] {
+        _ = try await processes.listProcesses()
+        if sampleDurationMs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(sampleDurationMs) * 1_000_000)
+        }
+        let sampled = try await processes.listProcesses()
+        let sorted = byMemory
+            ? sampled.sorted { $0.memoryBytes > $1.memoryBytes }
+            : sampled.sorted { $0.cpuUsage > $1.cpuUsage }
+        return limit > 0 ? Array(sorted.prefix(limit)) : sorted
     }
 
     /// Get processes using the most CPU
@@ -89,11 +141,9 @@ public final class LimenCore: @unchecked Sendable {
 
     /// Check which process is using a port
     public func whichProcessUsesPort(_ port: UInt16) async throws -> (pid: Int32, name: String)? {
-        // Try TCP first
         if let result = try await ports.findProcess(usingPort: port, protocol: .tcp) {
             return result
         }
-        // Then try UDP
         return try await ports.findProcess(usingPort: port, protocol: .udp)
     }
 
@@ -117,7 +167,11 @@ public final class LimenCore: @unchecked Sendable {
     /// Execute kill after user has confirmed - this actually sends the signal
     public func executeConfirmedKill(pid: Int32, forceQuit: Bool = false) async -> KillResult {
         let signal = forceQuit ? SIGKILL : SIGTERM
-        return await processes.executeConfirmedKill(pid: pid, signal: signal)
+        let result = await processes.executeConfirmedKill(pid: pid, signal: signal)
+        if case .success = result {
+            SocketSnapshotService.shared.invalidate()
+        }
+        return result
     }
 
     /// Get the safety level for a process
@@ -162,12 +216,70 @@ public final class LimenCore: @unchecked Sendable {
     public func closeAllNonCriticalPorts(forceQuit: Bool = false) async -> BulkCloseResult {
         await ports.closeAllNonCritical(forceQuit: forceQuit)
     }
+
+    /// Close a selected set of ports (PID-deduplicated).
+    public func closeSelectedPorts(_ selectedPorts: [Port], forceQuit: Bool = false, allowSystem: Bool = false) async -> BulkCloseResult {
+        if let portProvider = ports as? PortProvider {
+            return await portProvider.closePorts(selectedPorts, forceQuit: forceQuit, allowSystem: allowSystem)
+        }
+
+        // Fallback for custom PortProviding mocks.
+        var processedPIDs: Set<Int32> = []
+        var results: [BulkCloseResult.PortCloseResultItem] = []
+
+        for port in selectedPorts {
+            let level = port.safetyLevel
+            if level == .critical {
+                results.append(BulkCloseResult.PortCloseResultItem(
+                    port: port.number,
+                    protocol: port.protocol,
+                    processName: port.processName,
+                    result: .blocked(reason: "Critical system port"),
+                    safetyLevel: level
+                ))
+                continue
+            }
+            if level == .system && !allowSystem {
+                results.append(BulkCloseResult.PortCloseResultItem(
+                    port: port.number,
+                    protocol: port.protocol,
+                    processName: port.processName,
+                    result: .blocked(reason: "System port - requires individual confirmation"),
+                    safetyLevel: level
+                ))
+                continue
+            }
+            if let pid = port.pid, processedPIDs.contains(pid) {
+                results.append(BulkCloseResult.PortCloseResultItem(
+                    port: port.number,
+                    protocol: port.protocol,
+                    processName: port.processName,
+                    result: .success,
+                    safetyLevel: level
+                ))
+                continue
+            }
+            let closeResult = await ports.executeConfirmedClose(port: port.number, protocol: port.protocol, forceQuit: forceQuit)
+            if case .success = closeResult, let pid = port.pid {
+                processedPIDs.insert(pid)
+            }
+            results.append(BulkCloseResult.PortCloseResultItem(
+                port: port.number,
+                protocol: port.protocol,
+                processName: port.processName,
+                result: closeResult,
+                safetyLevel: level
+            ))
+        }
+
+        return BulkCloseResult(results: results)
+    }
 }
 
 // MARK: - System Snapshot
 
 /// Complete snapshot of system state at a point in time
-public struct SystemSnapshot: Sendable {
+public struct SystemSnapshot: Sendable, Codable {
     public let timestamp: Date
     public let processes: [Process]
     public let connections: [NetworkConnection]
@@ -197,6 +309,7 @@ public struct SystemSnapshot: Sendable {
 
 // MARK: - Observable Monitor
 
+#if canImport(Combine)
 /// Observable wrapper for real-time monitoring with SwiftUI/Combine
 @MainActor
 public final class LimenMonitor: ObservableObject {
@@ -229,7 +342,7 @@ public final class LimenMonitor: ObservableObject {
         refreshTask = Task {
             while !Task.isCancelled && isMonitoring {
                 await refresh()
-                try? await Task.sleep(for: .seconds(interval))
+                try? await Task.sleep(nanoseconds: UInt64(max(interval, 0.1) * 1_000_000_000))
             }
         }
     }
@@ -258,7 +371,6 @@ public final class LimenMonitor: ObservableObject {
             self.lastUpdated = Date()
             self.lastError = nil
 
-            // Run anomaly detection
             if anomalyDetectionEnabled {
                 let detected = core.anomalyDetection.analyze(
                     processes: procs,
@@ -276,7 +388,6 @@ public final class LimenMonitor: ObservableObject {
 
     // MARK: - Anomaly Detection Controls
 
-    /// Enable or disable anomaly detection
     public func setAnomalyDetection(enabled: Bool) {
         anomalyDetectionEnabled = enabled
         if !enabled {
@@ -285,74 +396,60 @@ public final class LimenMonitor: ObservableObject {
         }
     }
 
-    /// Update anomaly detection configuration
     public func updateAnomalyConfig(_ config: AnomalyDetectionConfig) {
         core.anomalyDetection.updateConfig(config)
     }
 
-    /// Get current anomaly configuration
     public func getAnomalyConfig() -> AnomalyDetectionConfig {
         core.anomalyDetection.getConfig()
     }
 
-    /// Reset anomaly baselines (useful after system changes)
     public func resetAnomalyBaselines() {
         core.anomalyDetection.resetBaselines()
         anomalies = []
         anomalySummary = AnomalySummary(anomalies: [])
     }
 
-    /// Get anomaly history
     public func getAnomalyHistory() -> [Anomaly] {
         core.anomalyDetection.getAnomalyHistory()
     }
 
-    /// Clear anomaly history
     public func clearAnomalyHistory() {
         core.anomalyDetection.clearHistory()
     }
 
-    /// Check if a process has anomalies
     public func hasAnomalies(pid: Int32) -> Bool {
         core.anomalyDetection.isProcessAnomalous(pid)
     }
 
-    /// Get anomalies for a specific process
     public func getAnomalies(forPid pid: Int32) -> [Anomaly] {
         core.anomalyDetection.getAnomaliesForProcess(pid)
     }
 
-    /// Check if a port has anomalies
     public func hasAnomalies(port: UInt16) -> Bool {
         core.anomalyDetection.isPortAnomalous(port)
     }
 
-    /// Get anomalies for a specific port
     public func getAnomalies(forPort port: UInt16) -> [Anomaly] {
         core.anomalyDetection.getAnomaliesForPort(port)
     }
 
-    /// Get anomalies filtered by category
     public func getAnomalies(category: AnomalyCategory) -> [Anomaly] {
         anomalies.filter { $0.category == category }
     }
 
-    /// Get anomalies filtered by minimum severity
     public func getAnomalies(minimumSeverity: AnomalySeverity) -> [Anomaly] {
         anomalies.filter { $0.severity >= minimumSeverity }
     }
 
     // MARK: - Process Control
 
-    /// Validate if a process can be killed
     public func validateKill(pid: Int32, force: Bool = false) async -> KillResult {
         await core.validateKill(pid: pid, force: force)
     }
 
-    /// Execute a confirmed kill
     public func executeKill(pid: Int32, forceQuit: Bool = false) async -> KillResult {
         let result = await core.executeConfirmedKill(pid: pid, forceQuit: forceQuit)
-        // Refresh process list after kill
         if case .success = result {
             await refresh()
         }
@@ -361,30 +458,24 @@ public final class LimenMonitor: ObservableObject {
 
     // MARK: - Port Control
 
-    /// Validate if a port can be closed
     public func validateClosePort(port: UInt16, protocol proto: Port.PortProtocol, force: Bool = false) async -> PortCloseResult {
         await core.validateClosePort(port: port, protocol: proto, force: force)
     }
 
-    /// Execute a confirmed port close
     public func executeClosePort(port: UInt16, protocol proto: Port.PortProtocol, forceQuit: Bool = false) async -> PortCloseResult {
         let result = await core.executeConfirmedClosePort(port: port, protocol: proto, forceQuit: forceQuit)
-        // Refresh port list after close
         if case .success = result {
             await refresh()
         }
         return result
     }
 
-    /// Get all ports that can be closed
     public func getClosablePorts() async -> [Port] {
         (try? await core.getClosablePorts()) ?? []
     }
 
-    /// Close all non-critical ports
     public func closeAllNonCriticalPorts(forceQuit: Bool = false) async -> BulkCloseResult {
         let result = await core.closeAllNonCriticalPorts(forceQuit: forceQuit)
-        // Refresh after bulk close
         if result.succeeded > 0 {
             await refresh()
         }
@@ -395,6 +486,7 @@ public final class LimenMonitor: ObservableObject {
         refreshTask?.cancel()
     }
 }
+#endif
 
 // MARK: - Formatting Helpers
 
@@ -414,7 +506,7 @@ public extension LimenCore {
         if unitIndex == 0 {
             return "\(bytes) B"
         }
-        return String(format: "%.1f %@", value, units[unitIndex])
+        return "\(String(format: "%.1f", value)) \(units[unitIndex])"
     }
 
     /// Format bytes per second to human readable string
@@ -428,19 +520,19 @@ public extension LimenCore {
             unitIndex += 1
         }
 
-        return String(format: "%.1f %@", value, units[unitIndex])
+        return "\(String(format: "%.1f", value)) \(units[unitIndex])"
     }
 
     /// Format percentage
     static func formatPercent(_ value: Double) -> String {
-        String(format: "%.1f%%", value)
+        "\(String(format: "%.1f", value))%"
     }
 
     /// Format process uptime
     static func formatUptime(from startTime: Date?) -> String {
         guard let start = startTime else { return "Unknown" }
 
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsed = max(0, Date().timeIntervalSince(start))
 
         if elapsed < 60 {
             return "\(Int(elapsed))s"

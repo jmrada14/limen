@@ -8,7 +8,7 @@
 import Foundation
 
 /// Information about a running process
-public struct Process: Identifiable, Hashable, Sendable {
+public struct Process: Identifiable, Hashable, Sendable, Codable {
     public let id: Int32  // PID
     public let parentId: Int32  // PPID
     public let name: String
@@ -24,7 +24,7 @@ public struct Process: Identifiable, Hashable, Sendable {
     public let startTime: Date?
     public let command: String?
 
-    public enum ProcessStatus: String, Sendable {
+    public enum ProcessStatus: String, Sendable, Codable {
         case running = "Running"
         case sleeping = "Sleeping"
         case idle = "Idle"
@@ -102,7 +102,7 @@ public protocol ProcessProviding: Sendable {
 }
 
 /// Node in a process tree
-public struct ProcessTreeNode: Identifiable, Sendable {
+public struct ProcessTreeNode: Identifiable, Sendable, Codable {
     public let id: Int32
     public let process: Process
     public var children: [ProcessTreeNode]

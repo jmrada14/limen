@@ -8,7 +8,7 @@
 import Foundation
 
 /// Safety level for a process - determines how hard it is to kill
-public enum ProcessSafetyLevel: Int, Comparable, Sendable {
+public enum ProcessSafetyLevel: Int, Comparable, Sendable, Codable {
     /// Critical system process - killing will crash/freeze the system
     /// These processes should NEVER be killed under any circumstances
     case critical = 0
@@ -58,7 +58,7 @@ public enum ProcessSafetyLevel: Int, Comparable, Sendable {
 }
 
 /// Result of attempting to kill a process
-public enum KillResult: Sendable {
+public enum KillResult: Sendable, Codable {
     case success
     case blocked(reason: String)
     case requiresConfirmation(level: ProcessSafetyLevel, message: String)
@@ -112,12 +112,17 @@ public struct ProcessSafety: Sendable {
         // Memory management
         "kernel",
         "memorystatus",
+
+        // Linux core processes
+        "systemd",
+        "init",
+        "kthreadd",
     ]
 
     /// PIDs that are always critical
     public static let criticalPIDs: Set<Int32> = [
         0,  // kernel
-        1,  // launchd
+        1,  // launchd / systemd / init
     ]
 
     // MARK: - System Processes (Warn strongly)
@@ -169,6 +174,18 @@ public struct ProcessSafety: Sendable {
         // System extensions
         "sysextd",
         "endpointsecurityd",
+
+        // Linux system services
+        "systemd-journald",
+        "systemd-udevd",
+        "systemd-logind",
+        "systemd-resolved",
+        "dbus-daemon",
+        "dbus-broker",
+        "containerd",
+        "dockerd",
+        "NetworkManager",
+        "sshd",
     ]
 
     // MARK: - Important Processes (Warn about data loss)
@@ -233,6 +250,8 @@ public struct ProcessSafety: Sendable {
         "Postgres",
     ]
 
+    private static let lowercasedImportantPatterns: [String] = importantProcessPatterns.map { $0.lowercased() }
+
     // MARK: - Classification
 
     /// Classify a process by its safety level
@@ -258,9 +277,10 @@ public struct ProcessSafety: Sendable {
             return .system
         }
 
-        // Check important processes (pattern matching)
-        for pattern in importantProcessPatterns {
-            if name.localizedCaseInsensitiveContains(pattern) {
+        // Check important processes (pre-lowercased substring match)
+        let lowerName = name.lowercased()
+        for pattern in lowercasedImportantPatterns {
+            if lowerName.contains(pattern) {
                 return .important
             }
         }

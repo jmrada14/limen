@@ -8,7 +8,7 @@
 import Foundation
 
 /// Information about a port
-public struct Port: Identifiable, Hashable, Sendable {
+public struct Port: Identifiable, Hashable, Sendable, Codable {
     public let id: UUID
     public let number: UInt16
     public let `protocol`: PortProtocol
@@ -18,15 +18,16 @@ public struct Port: Identifiable, Hashable, Sendable {
     public let processName: String?
     public let serviceName: String?
     public let connectionCount: Int
+    public let userId: UInt32?
 
-    public enum PortProtocol: String, Sendable, CaseIterable {
+    public enum PortProtocol: String, Sendable, CaseIterable, Codable {
         case tcp = "TCP"
         case udp = "UDP"
         case tcp6 = "TCP6"
         case udp6 = "UDP6"
     }
 
-    public enum PortState: String, Sendable {
+    public enum PortState: String, Sendable, Codable {
         case listening = "LISTENING"
         case established = "ESTABLISHED"
         case bound = "BOUND"
@@ -42,7 +43,8 @@ public struct Port: Identifiable, Hashable, Sendable {
         pid: Int32? = nil,
         processName: String? = nil,
         serviceName: String? = nil,
-        connectionCount: Int = 0
+        connectionCount: Int = 0,
+        userId: UInt32? = nil
     ) {
         self.id = id
         self.number = number
@@ -53,6 +55,7 @@ public struct Port: Identifiable, Hashable, Sendable {
         self.processName = processName
         self.serviceName = serviceName
         self.connectionCount = connectionCount
+        self.userId = userId
     }
 
     /// Common service names for well-known ports
@@ -83,14 +86,22 @@ public struct Port: Identifiable, Hashable, Sendable {
         case 1080: return "SOCKS"
         case 1433: return "MS SQL"
         case 1521: return "Oracle"
+        case 3000: return "Node/Dev"
         case 3306: return "MySQL"
         case 3389: return "RDP"
+        case 4200: return "Angular"
+        case 5000: return "Flask/Dev"
+        case 5173: return "Vite"
         case 5432: return "PostgreSQL"
         case 5672: return "AMQP"
         case 5900...5999: return "VNC"
         case 6379: return "Redis"
-        case 8080: return "HTTP Proxy"
+        case 8000: return "HTTP Dev"
+        case 8080: return "HTTP Alt"
         case 8443: return "HTTPS Alt"
+        case 8888: return "Jupyter"
+        case 9000: return "App/PHP-FPM"
+        case 9090: return "Prometheus"
         case 9200: return "Elasticsearch"
         case 27017: return "MongoDB"
         default: return nil
@@ -99,7 +110,7 @@ public struct Port: Identifiable, Hashable, Sendable {
 }
 
 /// Summary of port usage
-public struct PortSummary: Sendable {
+public struct PortSummary: Sendable, Codable {
     public let totalListening: Int
     public let totalEstablished: Int
     public let tcpPorts: Int
@@ -169,7 +180,7 @@ public protocol PortProviding: Sendable {
 }
 
 /// Result of bulk port close operation
-public struct BulkCloseResult: Sendable {
+public struct BulkCloseResult: Sendable, Codable {
     public let totalAttempted: Int
     public let succeeded: Int
     public let failed: Int
@@ -177,7 +188,7 @@ public struct BulkCloseResult: Sendable {
     public let skippedSystem: Int
     public let results: [PortCloseResultItem]
 
-    public struct PortCloseResultItem: Sendable, Identifiable {
+    public struct PortCloseResultItem: Sendable, Identifiable, Codable {
         public let id: UUID
         public let port: UInt16
         public let `protocol`: Port.PortProtocol

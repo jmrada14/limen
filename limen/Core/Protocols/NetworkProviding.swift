@@ -8,7 +8,7 @@
 import Foundation
 
 /// Represents a network connection
-public struct NetworkConnection: Identifiable, Hashable, Sendable {
+public struct NetworkConnection: Identifiable, Hashable, Sendable, Codable {
     public let id: UUID
     public let `protocol`: NetworkProtocol
     public let localAddress: String
@@ -22,14 +22,14 @@ public struct NetworkConnection: Identifiable, Hashable, Sendable {
     public let bytesOut: UInt64
     public let createdAt: Date?
 
-    public enum NetworkProtocol: String, Sendable {
+    public enum NetworkProtocol: String, Sendable, Codable {
         case tcp = "TCP"
         case udp = "UDP"
         case tcp6 = "TCP6"
         case udp6 = "UDP6"
     }
 
-    public enum ConnectionState: String, Sendable {
+    public enum ConnectionState: String, Sendable, Codable {
         case established = "ESTABLISHED"
         case listen = "LISTEN"
         case timeWait = "TIME_WAIT"
@@ -85,7 +85,7 @@ public struct NetworkConnection: Identifiable, Hashable, Sendable {
 }
 
 /// Network interface information
-public struct NetworkInterface: Identifiable, Hashable, Sendable {
+public struct NetworkInterface: Identifiable, Hashable, Sendable, Codable {
     public let id: String  // Interface name (e.g., "en0")
     public let name: String
     public let displayName: String
@@ -132,7 +132,7 @@ public struct NetworkInterface: Identifiable, Hashable, Sendable {
 }
 
 /// Network statistics snapshot
-public struct NetworkStats: Sendable {
+public struct NetworkStats: Sendable, Codable {
     public let timestamp: Date
     public let totalBytesIn: UInt64
     public let totalBytesOut: UInt64
