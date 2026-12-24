@@ -100,23 +100,35 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     }
 
     /// Wait up to `timeoutMs` for a PID to exit after receiving a termination signal.
-    public func waitForExit(pid: Int32, timeoutMs: Int = 300) async -> Bool {
+    /// When `expectedStartTime` is provided, a PID reused by a different process counts as exited.
+    public func waitForExit(pid: Int32, timeoutMs: Int = 800, expectedStartTime: Date? = nil) async -> Bool {
         guard pid > 1 else { return false }
-        let stepNs: UInt64 = 30_000_000  // 30ms
-        let maxSteps = max(1, timeoutMs / 30)
+        let stepNs: UInt64 = 25_000_000  // 25ms
+        let maxSteps = max(1, (timeoutMs + 24) / 25)
         for _ in 0..<maxSteps {
-            if kill(pid, 0) != 0 && errno == ESRCH {
-                return true
-            }
-            if (try? fetchProcess(pid: pid))?.status == .zombie {
+            if hasProcessExited(pid: pid, expectedStartTime: expectedStartTime) {
                 return true
             }
             try? await Task.sleep(nanoseconds: stepNs)
         }
+        return hasProcessExited(pid: pid, expectedStartTime: expectedStartTime)
+    }
+
+    private func hasProcessExited(pid: Int32, expectedStartTime: Date?) -> Bool {
         if kill(pid, 0) != 0 && errno == ESRCH {
             return true
         }
-        return (try? fetchProcess(pid: pid))?.status == .zombie
+        guard let proc = try? fetchProcess(pid: pid) else {
+            return kill(pid, 0) != 0 && errno == ESRCH
+        }
+        if proc.status == .zombie {
+            return true
+        }
+        if let expected = expectedStartTime, let actual = proc.startTime,
+           abs(actual.timeIntervalSince(expected)) > 1.0 {
+            return true
+        }
+        return false
     }
 
     // MARK: - Process Control (Kill)
@@ -171,14 +183,74 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
 
     /// Execute a confirmed kill - only call after confirmation received
     public func executeConfirmedKill(pid: Int32, signal: Int32 = SIGTERM) async -> KillResult {
+        await executeConfirmedKill(pid: pid, signal: signal, expectedStartTime: nil)
+    }
+
+    /// Execute a confirmed kill verifying `(pid, expectedStartTime)` when available to
+    /// prevent signaling a recycled PID (TOCTOU protection).
+    public func executeConfirmedKill(pid: Int32, signal: Int32, expectedStartTime: Date?) async -> KillResult {
         if let process = try? await getProcess(pid: pid) {
+            if let expected = expectedStartTime, let actual = process.startTime,
+               abs(actual.timeIntervalSince(expected)) > 1.0 {
+                return .failed(error: "PID \(pid) exited and was reused by '\(process.name)' — aborted signal")
+            }
             let level = ProcessSafety.classify(name: process.name, pid: pid, userId: process.userId)
             if level == .critical {
                 return .blocked(reason: "Critical system process - kill blocked for safety")
             }
+        } else if kill(pid, 0) != 0 && errno == ESRCH {
+            return .processNotFound
         }
 
         return await performKill(pid: pid, signal: signal)
+    }
+
+    /// Send `SIGTERM` (or `SIGKILL` when `forceQuit`), verify exit within `graceTimeoutMs`,
+    /// and optionally escalate from `SIGTERM` to `SIGKILL` if the process stays alive.
+    public func terminateAndVerify(
+        pid: Int32,
+        forceQuit: Bool,
+        expectedStartTime: Date? = nil,
+        escalate: Bool = false,
+        graceTimeoutMs: Int = 800
+    ) async -> KillResult {
+        let initialSignal = forceQuit ? SIGKILL : SIGTERM
+        let initialResult = await executeConfirmedKill(
+            pid: pid,
+            signal: initialSignal,
+            expectedStartTime: expectedStartTime
+        )
+
+        if case .processNotFound = initialResult {
+            return .processNotFound
+        }
+        guard case .success = initialResult else {
+            return initialResult
+        }
+
+        let waitTimeout = forceQuit ? min(graceTimeoutMs, 400) : graceTimeoutMs
+        if await waitForExit(pid: pid, timeoutMs: waitTimeout, expectedStartTime: expectedStartTime) {
+            return .success
+        }
+
+        if !forceQuit && escalate {
+            let killRes = await executeConfirmedKill(
+                pid: pid,
+                signal: SIGKILL,
+                expectedStartTime: expectedStartTime
+            )
+            if case .processNotFound = killRes {
+                return .success
+            }
+            guard case .success = killRes else {
+                return killRes
+            }
+            let exited = await waitForExit(pid: pid, timeoutMs: 400, expectedStartTime: expectedStartTime)
+            return exited ? .success : .failed(error: "Process \(pid) did not exit after SIGKILL")
+        }
+
+        let sigLabel = forceQuit ? "SIGKILL" : "SIGTERM"
+        return .failed(error: "Process \(pid) is still running after \(sigLabel) (pass --force or --escalate)")
     }
 
     private func performKill(pid: Int32, signal: Int32) async -> KillResult {
@@ -261,12 +333,23 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
         }
         lock.unlock()
 
-        let username: String
-        if let passwd = getpwuid(uid) {
-            username = String(cString: passwd.pointee.pw_name)
-        } else {
-            username = "\(uid)"
+        var pwd = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var bufSize = max(Int(sysconf(Int32(_SC_GETPW_R_SIZE_MAX))), 1024)
+        var resolvedName: String?
+        while bufSize <= 65536 {
+            var buffer = [CChar](repeating: 0, count: bufSize)
+            let rc = getpwuid_r(uid, &pwd, &buffer, buffer.count, &result)
+            if rc == 0, let res = result {
+                resolvedName = String(cString: res.pointee.pw_name)
+                break
+            } else if rc == ERANGE {
+                bufSize *= 2
+            } else {
+                break
+            }
         }
+        let username = resolvedName ?? "\(uid)"
 
         lock.lock()
         userCache[uid] = username

@@ -30,6 +30,9 @@ public final class LimenCore: @unchecked Sendable {
     public let processes: ProcessProviding
     public let network: NetworkProviding
     public let ports: PortProviding
+    public let wifi: WiFiProviding
+    public let networkAnalyzer: NetworkAnalyzer
+    public let packets: PacketCaptureService
 
     // MARK: - Anomaly Detection
 
@@ -41,14 +44,20 @@ public final class LimenCore: @unchecked Sendable {
         processProvider: ProcessProviding? = nil,
         networkProvider: NetworkProviding? = nil,
         portProvider: PortProviding? = nil,
-        anomalyConfig: AnomalyDetectionConfig? = nil
+        anomalyConfig: AnomalyDetectionConfig? = nil,
+        wifiProvider: WiFiProviding? = nil
     ) {
         let procProvider = (processProvider as? ProcessProvider) ?? ProcessProvider()
         let netProvider = (networkProvider as? NetworkProvider) ?? NetworkProvider()
+        let resolvedNet = networkProvider ?? netProvider
+        let resolvedWiFi = wifiProvider ?? WiFiProvider()
 
         self.processes = processProvider ?? procProvider
-        self.network = networkProvider ?? netProvider
+        self.network = resolvedNet
         self.ports = portProvider ?? PortProvider(networkProvider: netProvider, processProvider: procProvider)
+        self.wifi = resolvedWiFi
+        self.networkAnalyzer = NetworkAnalyzer(networkProvider: resolvedNet, wifiProvider: resolvedWiFi)
+        self.packets = PacketCaptureService(networkProvider: resolvedNet)
         self.anomalyDetection = AnomalyDetectionService(config: anomalyConfig ?? AnomalyDetectionConfig())
     }
 
@@ -174,6 +183,34 @@ public final class LimenCore: @unchecked Sendable {
         return result
     }
 
+    /// Execute a verified kill with TOCTOU `(pid, startTime)` protection and optional
+    /// SIGTERM -> SIGKILL escalation.
+    public func terminateProcessVerified(
+        pid: Int32,
+        forceQuit: Bool = false,
+        expectedStartTime: Date? = nil,
+        escalate: Bool = false,
+        graceTimeoutMs: Int = 800
+    ) async -> KillResult {
+        let result: KillResult
+        if let provider = processes as? ProcessProvider {
+            result = await provider.terminateAndVerify(
+                pid: pid,
+                forceQuit: forceQuit,
+                expectedStartTime: expectedStartTime,
+                escalate: escalate,
+                graceTimeoutMs: graceTimeoutMs
+            )
+        } else {
+            let signal = forceQuit ? SIGKILL : SIGTERM
+            result = await processes.executeConfirmedKill(pid: pid, signal: signal)
+        }
+        if case .success = result {
+            SocketSnapshotService.shared.invalidate()
+        }
+        return result
+    }
+
     /// Get the safety level for a process
     public func getProcessSafetyLevel(pid: Int32) async -> ProcessSafetyLevel? {
         guard let process = try? await processes.getProcess(pid: pid) else {
@@ -217,10 +254,56 @@ public final class LimenCore: @unchecked Sendable {
         await ports.closeAllNonCritical(forceQuit: forceQuit)
     }
 
-    /// Close a selected set of ports (PID-deduplicated).
-    public func closeSelectedPorts(_ selectedPorts: [Port], forceQuit: Bool = false, allowSystem: Bool = false) async -> BulkCloseResult {
+    /// Close a selected set of detailed ports, preserving captured process `startTime`
+    /// metadata for TOCTOU PID-reuse protection and avoiding redundant `getProcess` calls.
+    public func closeDetailedPorts(
+        _ detailedPorts: [DetailedPort],
+        forceQuit: Bool = false,
+        allowSystem: Bool = false,
+        escalate: Bool = false,
+        graceTimeoutMs: Int = 800
+    ) async -> BulkCloseResult {
         if let portProvider = ports as? PortProvider {
-            return await portProvider.closePorts(selectedPorts, forceQuit: forceQuit, allowSystem: allowSystem)
+            var knownProcesses: [Int32: Process] = [:]
+            for item in detailedPorts {
+                if let proc = item.process {
+                    knownProcesses[proc.id] = proc
+                }
+            }
+            return await portProvider.closePorts(
+                detailedPorts.map(\.port),
+                forceQuit: forceQuit,
+                allowSystem: allowSystem,
+                escalate: escalate,
+                graceTimeoutMs: graceTimeoutMs,
+                knownProcesses: knownProcesses
+            )
+        }
+        return await closeSelectedPorts(
+            detailedPorts.map(\.port),
+            forceQuit: forceQuit,
+            allowSystem: allowSystem,
+            escalate: escalate,
+            graceTimeoutMs: graceTimeoutMs
+        )
+    }
+
+    /// Close a selected set of ports (PID-deduplicated).
+    public func closeSelectedPorts(
+        _ selectedPorts: [Port],
+        forceQuit: Bool = false,
+        allowSystem: Bool = false,
+        escalate: Bool = false,
+        graceTimeoutMs: Int = 800
+    ) async -> BulkCloseResult {
+        if let portProvider = ports as? PortProvider {
+            return await portProvider.closePorts(
+                selectedPorts,
+                forceQuit: forceQuit,
+                allowSystem: allowSystem,
+                escalate: escalate,
+                graceTimeoutMs: graceTimeoutMs
+            )
         }
 
         // Fallback for custom PortProviding mocks.
@@ -320,6 +403,7 @@ public final class LimenMonitor: ObservableObject {
     @Published public var connections: [NetworkConnection] = []
     @Published public var ports: [Port] = []
     @Published public var networkStats: NetworkStats?
+    @Published public var wifiSnapshot: WiFiInterfaceSnapshot?
     @Published public var isMonitoring: Bool = false
     @Published public var lastError: Error?
     @Published public var lastUpdated: Date?
@@ -361,13 +445,15 @@ public final class LimenMonitor: ObservableObject {
             async let c = core.network.listConnections()
             async let pt = core.ports.listListeningPorts()
             async let s = core.network.getStats()
+            async let w = core.wifi.currentLink(interfaceName: nil)
 
-            let (procs, conns, ports, stats) = try await (p, c, pt, s)
+            let (procs, conns, ports, stats, wifiSnap) = try await (p, c, pt, s, w)
 
             self.processes = procs
             self.connections = conns
             self.ports = ports
             self.networkStats = stats
+            self.wifiSnapshot = wifiSnap
             self.lastUpdated = Date()
             self.lastError = nil
 

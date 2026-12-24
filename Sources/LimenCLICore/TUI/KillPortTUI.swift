@@ -10,7 +10,7 @@ import LimenCore
 
 public enum KillPortTUIOutcome: Sendable {
     case cancelled
-    case execute(ports: [DetailedPort], forceKill: Bool)
+    case execute(ports: [DetailedPort], forceKill: Bool, escalate: Bool)
 }
 
 public final class KillPortTUI {
@@ -33,6 +33,9 @@ public final class KillPortTUI {
         try terminal.enterRawModeAndAlternateScreen()
         defer { terminal.restore() }
 
+        var lastSize: TerminalSize?
+        var lastFrame: String?
+
         while true {
             let size = TerminalController.windowSize()
             // Reserve lines for header (2), filter bar (2), table header (2),
@@ -40,10 +43,19 @@ public final class KillPortTUI {
             let viewportRows = max(3, size.rows - 15)
             state.clampCursor(viewportRows: viewportRows)
 
-            let frame = renderFrame(state: state, size: size, viewportRows: viewportRows)
-            terminal.writeRaw(frame)
+            let resized = (lastSize != size)
+            let frame = renderFrame(state: state, size: size, viewportRows: viewportRows, clearAll: resized)
+            if frame != lastFrame || resized {
+                terminal.writeRaw(frame)
+                lastFrame = frame
+                lastSize = size
+            }
 
-            guard let key = terminal.readKey() else { continue }
+            guard let key = terminal.readKey(timeoutMs: 250) else { continue }
+            if key == .resize {
+                continue
+            }
+
             let action = state.handleKey(key, viewportRows: viewportRows)
 
             switch action {
@@ -52,7 +64,7 @@ public final class KillPortTUI {
             case .cancel:
                 return .cancelled
             case .confirmAndExecute(let ports, let forceKill):
-                return .execute(ports: ports, forceKill: forceKill)
+                return .execute(ports: ports, forceKill: forceKill, escalate: state.escalateToKill)
             case .reload(let listeningOnly):
                 do {
                     let refreshed = try await core.getDetailedPorts(listeningOnly: listeningOnly)
@@ -64,7 +76,7 @@ public final class KillPortTUI {
         }
     }
 
-    public func renderFrame(state: KillPortState, size: TerminalSize, viewportRows: Int) -> String {
+    public func renderFrame(state: KillPortState, size: TerminalSize, viewportRows: Int, clearAll: Bool = false) -> String {
         let cols = size.columns
         let visible = state.visibleItems
         var lines: [String] = []
@@ -72,9 +84,14 @@ public final class KillPortTUI {
 
         // 1. Header bar
         let modeBadge = state.listeningOnly ? style.cyan("Listening") : style.yellow("All Active")
-        let signalBadge = state.forceKill
-            ? style.bgRed(" SIGKILL (-9) ")
-            : style.bgGreen(" SIGTERM (-15) ")
+        let signalBadge: String
+        if state.forceKill {
+            signalBadge = style.bgRed(" SIGKILL (-9) ")
+        } else if state.escalateToKill {
+            signalBadge = style.bgYellow(" SIGTERM→KILL ")
+        } else {
+            signalBadge = style.bgGreen(" SIGTERM (-15) ")
+        }
         let selectionSummary = state.selectedKeys.isEmpty
             ? style.dim("0 selected")
             : style.bold(style.green("\(state.selectedKeys.count) selected (\(state.selectedUniquePIDCount) PID\(state.selectedUniquePIDCount == 1 ? "" : "s"))"))
@@ -244,7 +261,7 @@ public final class KillPortTUI {
         // 5. Footer / inline prompt / status line
         if state.pendingSystemConfirmation {
             let sysPorts = state.selectedItems.filter { $0.safetyLevel == .system }.map { String($0.number) }.joined(separator: ", ")
-            let sigName = state.forceKill ? "SIGKILL" : "SIGTERM"
+            let sigName = state.forceKill ? "SIGKILL" : (state.escalateToKill ? "SIGTERM→KILL" : "SIGTERM")
             lines.append(style.bgYellow(" ⚠ SYSTEM PORT WARNING: Selected includes system port(s) [\(sysPorts)]. Send \(sigName)? [y/N] "))
         } else if let message = state.statusMessage {
             lines.append(style.yellow(ANSIStyle.truncate(message, to: cols)))
@@ -252,9 +269,10 @@ public final class KillPortTUI {
             lines.append("")
         }
 
-        let controls = "↑↓/jk Move • Space Select • a All Closable • / Filter • f SIGTERM/SIGKILL • l Listen/All • r Refresh • Enter Kill • q Quit"
+        let controls = "↑↓/jk Move • Space Select • a All • / Filter • f Force • e Escalate • l Listen/All • r Refresh • Enter Kill • q Quit"
         lines.append(style.dim(ANSIStyle.truncate(controls, to: cols)))
 
-        return "\u{1B}[H\u{1B}[2J" + lines.joined(separator: "\r\n")
+        let prefix = clearAll ? "\u{1B}[H\u{1B}[2J" : "\u{1B}[H"
+        return prefix + lines.map { $0 + "\u{1B}[K" }.joined(separator: "\r\n") + "\u{1B}[J"
     }
 }

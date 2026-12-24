@@ -63,12 +63,38 @@ public struct ProcessesListCommand: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Show full untruncated command column.")
     var wide: Bool = false
 
+    @Flag(name: .shortAndLong, help: "Open the interactive multi-select process picker TUI.")
+    var interactive: Bool = false
+
+    @Flag(name: .shortAndLong, help: "Auto-escalate SIGTERM to SIGKILL when used with --interactive.")
+    var escalate: Bool = false
+
     @Flag(name: .long, help: "Output JSON.")
     var json: Bool = false
 
     public init() {}
 
     public func run() async throws {
+        if interactive {
+            let sortOrder: KillProcessSortOrder
+            switch sort {
+            case .cpu: sortOrder = .cpu
+            case .mem: sortOrder = .memory
+            case .pid: sortOrder = .pid
+            case .name: sortOrder = .name
+            }
+            try await KillProcessCommand.runInteractive(
+                filter: search,
+                sortOrder: sortOrder,
+                force: false,
+                escalate: escalate,
+                yes: false,
+                sample: sample,
+                json: json
+            )
+            return
+        }
+
         let core = LimenCore.shared
         let style = ANSIStyle.standard
 
@@ -221,6 +247,9 @@ public struct ProcessesKillCommand: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Force quit with SIGKILL (-9).")
     var force: Bool = false
 
+    @Flag(name: .shortAndLong, help: "Send SIGTERM first, then escalate to SIGKILL (-9) if the process does not exit within the grace timeout.")
+    var escalate: Bool = false
+
     @Flag(name: .shortAndLong, help: "Skip confirmation prompts.")
     var yes: Bool = false
 
@@ -233,6 +262,32 @@ public struct ProcessesKillCommand: AsyncParsableCommand {
         guard !pids.isEmpty else {
             throw ValidationError("Provide at least one PID.")
         }
+        try await Self.executeKills(pids: pids, force: force, escalate: escalate, yes: yes, json: json)
+    }
+
+    static func executeKills(
+        pids: [Int32],
+        force: Bool,
+        escalate: Bool,
+        yes: Bool,
+        json: Bool
+    ) async throws {
+        let core = LimenCore.shared
+        var targets: [(Int32, LimenProcess?)] = []
+        targets.reserveCapacity(pids.count)
+        for pid in pids {
+            targets.append((pid, try? await core.processes.getProcess(pid: pid)))
+        }
+        try await executeKills(targets: targets, force: force, escalate: escalate, yes: yes, json: json)
+    }
+
+    static func executeKills(
+        targets: [(Int32, LimenProcess?)],
+        force: Bool,
+        escalate: Bool,
+        yes: Bool,
+        json: Bool
+    ) async throws {
         let core = LimenCore.shared
         let style = ANSIStyle.standard
 
@@ -243,54 +298,79 @@ public struct ProcessesKillCommand: AsyncParsableCommand {
         }
 
         var outcomes: [KillItem] = []
+        var hasFailure = false
 
-        for pid in pids {
-            let proc = try? await core.processes.getProcess(pid: pid)
-            let validation = await core.validateKill(pid: pid, force: force)
+        for (pid, proc) in targets {
+            let validation: KillResult
+            if let proc {
+                validation = ProcessSafety.validateKill(
+                    name: proc.name,
+                    pid: pid,
+                    userId: proc.userId,
+                    force: force
+                )
+            } else {
+                validation = await core.validateKill(pid: pid, force: force)
+            }
 
             switch validation {
-            case .blocked:
+            case .blocked, .accessDenied, .processNotFound, .failed:
                 outcomes.append(KillItem(pid: pid, name: proc?.name, result: validation))
-            case .accessDenied, .processNotFound, .failed:
-                outcomes.append(KillItem(pid: pid, name: proc?.name, result: validation))
+                hasFailure = true
             case .requiresConfirmation(let level, _):
                 if !yes && !json {
                     let warn = level == .system ? " [SYSTEM PROCESS]" : ""
-                    let sig = force ? "SIGKILL" : "SIGTERM"
+                    let sig = force ? "SIGKILL" : (escalate ? "SIGTERM→KILL" : "SIGTERM")
                     if !SharedHelpers.promptConfirmation("Send \(sig) to \(proc?.name ?? "PID \(pid)") (\(pid))\(warn)?") {
                         outcomes.append(KillItem(pid: pid, name: proc?.name, result: .blocked(reason: "Cancelled by user")))
+                        hasFailure = true
                         continue
                     }
                 }
-                let result = await core.executeConfirmedKill(pid: pid, forceQuit: force)
+                let result = await core.terminateProcessVerified(
+                    pid: pid,
+                    forceQuit: force,
+                    expectedStartTime: proc?.startTime,
+                    escalate: escalate
+                )
+                if case .success = result {} else { hasFailure = true }
                 outcomes.append(KillItem(pid: pid, name: proc?.name, result: result))
             case .success:
-                let result = await core.executeConfirmedKill(pid: pid, forceQuit: force)
+                let result = await core.terminateProcessVerified(
+                    pid: pid,
+                    forceQuit: force,
+                    expectedStartTime: proc?.startTime,
+                    escalate: escalate
+                )
+                if case .success = result {} else { hasFailure = true }
                 outcomes.append(KillItem(pid: pid, name: proc?.name, result: result))
             }
         }
 
         if json {
             try JSONOutput.printJSON(outcomes)
-            return
+        } else {
+            for item in outcomes {
+                let nameStr = item.name ?? "(unknown)"
+                switch item.result {
+                case .success:
+                    print("\(style.green("✓")) Terminated \(nameStr) (PID \(item.pid))")
+                case .blocked(let reason):
+                    print("\(style.red("✗")) Blocked \(nameStr) (PID \(item.pid)): \(reason.split(separator: "\n").first.map(String.init) ?? reason)")
+                case .accessDenied:
+                    print("\(style.red("✗")) Access denied for \(nameStr) (PID \(item.pid)) — try sudo")
+                case .processNotFound:
+                    print("\(style.dim("•")) Process \(item.pid) not found")
+                case .failed(let error):
+                    print("\(style.red("✗")) Failed \(nameStr) (PID \(item.pid)): \(error)")
+                case .requiresConfirmation:
+                    break
+                }
+            }
         }
 
-        for item in outcomes {
-            let nameStr = item.name ?? "(unknown)"
-            switch item.result {
-            case .success:
-                print("\(style.green("✓")) Terminated \(nameStr) (PID \(item.pid))")
-            case .blocked(let reason):
-                print("\(style.red("✗")) Blocked \(nameStr) (PID \(item.pid)): \(reason.split(separator: "\n").first.map(String.init) ?? reason)")
-            case .accessDenied:
-                print("\(style.red("✗")) Access denied for \(nameStr) (PID \(item.pid)) — try sudo")
-            case .processNotFound:
-                print("\(style.dim("•")) Process \(item.pid) not found")
-            case .failed(let error):
-                print("\(style.red("✗")) Failed \(nameStr) (PID \(item.pid)): \(error)")
-            case .requiresConfirmation:
-                break
-            }
+        if hasFailure {
+            throw ExitCode.failure
         }
     }
 }

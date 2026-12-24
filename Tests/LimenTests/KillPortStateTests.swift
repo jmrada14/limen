@@ -121,4 +121,19 @@ final class KillPortStateTests: XCTestCase {
             XCTFail("Expected confirmAndExecute after confirming system port")
         }
     }
+
+    func testEscalateToggleAndResizeAreHandled() {
+        var state = KillPortState(items: makeFixtureItems())
+        XCTAssertFalse(state.escalateToKill)
+
+        XCTAssertEqual(state.handleKey(.char("e"), viewportRows: 10), .none)
+        XCTAssertTrue(state.escalateToKill)
+        XCTAssertTrue(state.statusMessage?.contains("Auto-escalation enabled") ?? false)
+
+        XCTAssertEqual(state.handleKey(.resize, viewportRows: 10), .none)
+        XCTAssertTrue(state.escalateToKill)
+
+        XCTAssertEqual(state.handleKey(.char("e"), viewportRows: 10), .none)
+        XCTAssertFalse(state.escalateToKill)
+    }
 }
