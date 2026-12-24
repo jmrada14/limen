@@ -99,6 +99,12 @@ public struct NetworkInterface: Identifiable, Hashable, Sendable, Codable {
     public let bytesOut: UInt64
     public let packetsIn: UInt64
     public let packetsOut: UInt64
+    public let errorsIn: UInt64
+    public let errorsOut: UInt64
+    public let dropsIn: UInt64
+    public let dropsOut: UInt64
+    public let collisions: UInt64
+    public let isWireless: Bool
 
     public init(
         id: String,
@@ -113,7 +119,13 @@ public struct NetworkInterface: Identifiable, Hashable, Sendable, Codable {
         bytesIn: UInt64 = 0,
         bytesOut: UInt64 = 0,
         packetsIn: UInt64 = 0,
-        packetsOut: UInt64 = 0
+        packetsOut: UInt64 = 0,
+        errorsIn: UInt64 = 0,
+        errorsOut: UInt64 = 0,
+        dropsIn: UInt64 = 0,
+        dropsOut: UInt64 = 0,
+        collisions: UInt64 = 0,
+        isWireless: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -128,6 +140,12 @@ public struct NetworkInterface: Identifiable, Hashable, Sendable, Codable {
         self.bytesOut = bytesOut
         self.packetsIn = packetsIn
         self.packetsOut = packetsOut
+        self.errorsIn = errorsIn
+        self.errorsOut = errorsOut
+        self.dropsIn = dropsIn
+        self.dropsOut = dropsOut
+        self.collisions = collisions
+        self.isWireless = isWireless
     }
 }
 
