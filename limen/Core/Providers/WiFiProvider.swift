@@ -86,10 +86,12 @@ public final class WiFiProvider: WiFiProviding, @unchecked Sendable {
             var nearby = performScan ? self.fetchNearbyNetworks(interfaceName: interfaceName) : []
 
             #if os(macOS)
-            // Only invoke the slow `system_profiler SPAirPortDataType` fallback when scanning
-            // or when CoreWLAN could not provide live RSSI metrics.
-            if !ifaces.isEmpty, (performScan || ifaces.contains(where: { $0.isAssociated && $0.rssi == nil })) {
-                let prof = self.fetchMacOSProfilerCached(forceRefresh: performScan)
+            // Only invoke the slow `system_profiler SPAirPortDataType` fallback when CoreWLAN
+            // failed to return nearby networks during a scan or could not provide live RSSI.
+            let needsFallbackScan = performScan && nearby.isEmpty
+            let needsFallbackRSSI = ifaces.contains(where: { $0.isAssociated && $0.rssi == nil })
+            if !ifaces.isEmpty, (needsFallbackScan || needsFallbackRSSI) {
+                let prof = self.fetchMacOSProfilerCached(forceRefresh: needsFallbackScan)
                 ifaces = self.mergeMacOSProfiler(interfaces: ifaces, profilerInterfaces: prof.interfaces)
                 if nearby.isEmpty && !prof.nearby.isEmpty {
                     nearby = prof.nearby

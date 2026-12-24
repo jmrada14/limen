@@ -40,6 +40,11 @@ struct WiFiSecurityView: View {
 
                     Spacer()
 
+                    if store.isScanningWiFi {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
                     Button {
                         Task { await store.refreshWiFi(performScan: false) }
                     } label: {
