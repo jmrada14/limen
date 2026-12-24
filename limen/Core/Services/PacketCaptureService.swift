@@ -14,11 +14,7 @@ import Glibc
 #endif
 
 // Async-signal-safe stop flag used only while live capture is active.
-private var gCaptureStopFlag: sig_atomic_t = 0
-
-private func handleCaptureSigInt(_ sig: Int32) {
-    gCaptureStopFlag = 1
-}
+nonisolated(unsafe) private var gCaptureStopFlag: sig_atomic_t = 0
 
 /// Maps dissected packet endpoints to owning `(pid, processName)` using cached socket snapshots.
 public final class PacketProcessAttributor: @unchecked Sendable {
@@ -297,7 +293,9 @@ public final class PacketCaptureService: @unchecked Sendable {
         await attributor.refreshIfNeeded()
 
         gCaptureStopFlag = 0
-        let prevSigInt = signal(SIGINT, handleCaptureSigInt)
+        let prevSigInt = signal(SIGINT, { _ in
+            gCaptureStopFlag = 1
+        })
         defer { signal(SIGINT, prevSigInt) }
 
         while gCaptureStopFlag == 0 && !Task.isCancelled {

@@ -89,7 +89,7 @@ final class PacketCaptureAndDissectorTests: XCTestCase {
 
         let devs = try LibpcapBridge.listDevices()
         XCTAssertFalse(devs.isEmpty)
-        XCTAssertTrue(devs.contains(where: { $0.name == "lo" }))
+        XCTAssertTrue(devs.contains(where: { $0.isLoopback || $0.name == "lo" || $0.name == "lo0" }))
 
         let bpf = try LibpcapBridge.compileOfflineFilter(expression: "tcp and port 443", linkType: DataLinkType.ethernet.rawValue)
         let pkt443 = Data(buildEthernetFrame(etherType: 0x0800, payload: buildIPv4(proto: 6, src: [10, 0, 0, 2], dst: [1, 1, 1, 1], payload: buildTCP(srcPort: 50000, dstPort: 443, flags: 0x02))))

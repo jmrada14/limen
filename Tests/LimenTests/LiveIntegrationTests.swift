@@ -51,10 +51,7 @@ final class LiveIntegrationTests: XCTestCase {
 
         try child.run()
         defer {
-            if child.isRunning {
-                kill(child.processIdentifier, SIGKILL)
-                child.waitUntilExit()
-            }
+            cleanupChild(child)
         }
 
         // Read single newline-terminated port line via POSIX read.
@@ -121,10 +118,7 @@ final class LiveIntegrationTests: XCTestCase {
         child.standardError = FileHandle.nullDevice
         try child.run()
         defer {
-            if child.isRunning {
-                kill(child.processIdentifier, SIGKILL)
-                child.waitUntilExit()
-            }
+            cleanupChild(child)
         }
 
         let portString = readLineFromFD(stdoutPipe.fileHandleForReading.fileDescriptor)
@@ -184,10 +178,7 @@ final class LiveIntegrationTests: XCTestCase {
         child.standardError = FileHandle.nullDevice
         try child.run()
         defer {
-            if child.isRunning {
-                kill(child.processIdentifier, SIGKILL)
-                child.waitUntilExit()
-            }
+            cleanupChild(child)
         }
         _ = readLineFromFD(stdoutPipe.fileHandleForReading.fileDescriptor)
 
@@ -204,6 +195,22 @@ final class LiveIntegrationTests: XCTestCase {
             XCTFail("Expected .failed due to mismatched startTime, got \(result)")
         }
         XCTAssertTrue(child.isRunning, "Child must remain alive when startTime check aborts signal")
+    }
+
+    private func cleanupChild(_ child: Foundation.Process) {
+        let pid = child.processIdentifier
+        guard pid > 0 else { return }
+        if child.isRunning {
+            kill(pid, SIGKILL)
+        }
+        var status: Int32 = 0
+        for _ in 0..<50 {
+            let rc = waitpid(pid, &status, WNOHANG)
+            if rc == pid || (rc < 0 && errno == ECHILD) {
+                break
+            }
+            usleep(10_000)
+        }
     }
 
     private func readLineFromFD(_ fd: Int32) -> String {

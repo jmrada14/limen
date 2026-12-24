@@ -86,7 +86,9 @@ public final class WiFiProvider: WiFiProviding, @unchecked Sendable {
             var nearby = performScan ? self.fetchNearbyNetworks(interfaceName: interfaceName) : []
 
             #if os(macOS)
-            if !ifaces.isEmpty, (performScan || ifaces.contains(where: { $0.isAssociated && ($0.rssi == nil || $0.mcsIndex == nil) })) {
+            // Only invoke the slow `system_profiler SPAirPortDataType` fallback when scanning
+            // or when CoreWLAN could not provide live RSSI metrics.
+            if !ifaces.isEmpty, (performScan || ifaces.contains(where: { $0.isAssociated && $0.rssi == nil })) {
                 let prof = self.fetchMacOSProfilerCached(forceRefresh: performScan)
                 ifaces = self.mergeMacOSProfiler(interfaces: ifaces, profilerInterfaces: prof.interfaces)
                 if nearby.isEmpty && !prof.nearby.isEmpty {

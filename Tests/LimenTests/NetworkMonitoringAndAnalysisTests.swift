@@ -80,7 +80,11 @@ final class NetworkMonitoringAndAnalysisTests: XCTestCase {
 
         let bindRc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                #if canImport(Darwin)
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                #else
+                Glibc.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                #endif
             }
         }
         XCTAssertEqual(bindRc, 0)

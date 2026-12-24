@@ -16,7 +16,7 @@ public enum LatencyProber {
     // MARK: - Target Parsing
 
     /// Splits `"host:port"` or `"[::1]:443"` into `(host, port)`.
-    public static func parseTarget(_ target: String) -> (host: String, port: UInt16?) {
+    nonisolated public static func parseTarget(_ target: String) -> (host: String, port: UInt16?) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("["), let closeBracket = trimmed.firstIndex(of: "]") {
             let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
@@ -46,7 +46,7 @@ public enum LatencyProber {
         }.value
     }
 
-    private static func measureDNSLookupSync(hostname: String) -> (resolvedIP: String?, durationMs: Double?) {
+    nonisolated private static func measureDNSLookupSync(hostname: String) -> (resolvedIP: String?, durationMs: Double?) {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         #if os(Linux)
@@ -165,7 +165,7 @@ public enum LatencyProber {
         }.value
     }
 
-    private static func singleTCPProbe(
+    nonisolated private static func singleTCPProbe(
         host: String,
         port: UInt16,
         timeoutMs: Int,
@@ -312,7 +312,7 @@ public enum LatencyProber {
         }.value
     }
 
-    public static func extractPingRTT(from output: String) -> Double? {
+    nonisolated public static func extractPingRTT(from output: String) -> Double? {
         guard let range = output.range(of: "time=") ?? output.range(of: "time<") else {
             return nil
         }
@@ -328,7 +328,7 @@ public enum LatencyProber {
         return Double(token)
     }
 
-    private static func extractPingIP(from output: String) -> String? {
+    nonisolated private static func extractPingIP(from output: String) -> String? {
         guard let open = output.firstIndex(of: "("),
               let close = output[open...].firstIndex(of: ")") else {
             return nil
@@ -339,7 +339,7 @@ public enum LatencyProber {
 
     // MARK: - Statistics Summary
 
-    public static func summarize(samples: [ProbeSample]) -> (
+    nonisolated public static func summarize(samples: [ProbeSample]) -> (
         transmitted: Int,
         received: Int,
         packetLossPercent: Double,

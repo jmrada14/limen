@@ -212,23 +212,34 @@ public final class NetworkProvider: NetworkProviding, @unchecked Sendable {
             }
             #endif
             if family == AF_LINK {
-                let linkAddr = UnsafeRawPointer(ifaAddr).assumingMemoryBound(to: sockaddr_dl.self)
+                let rawPtr = UnsafeRawPointer(ifaAddr)
+                let linkAddr = rawPtr.assumingMemoryBound(to: sockaddr_dl.self)
                 let macLength = Int(linkAddr.pointee.sdl_alen)
                 let nameLength = Int(linkAddr.pointee.sdl_nlen)
+                let sdlLen = Int(linkAddr.pointee.sdl_len)
 
-                if macLength == 6 {
-                    let macBytes = linkAddr.pointee.sdl_data
-                    let mac = withUnsafeBytes(of: macBytes) { buffer -> String in
-                        let start = nameLength
-                        let end = min(start + 6, buffer.count)
-                        guard end - start == 6 else { return "" }
-                        return buffer[start..<end].map { byte -> String in
-                            let hex = String(byte, radix: 16)
-                            return hex.count == 1 ? "0\(hex)" : hex
-                        }.joined(separator: ":")
-                    }
-                    if !mac.isEmpty {
-                        entry.mac = mac
+                if macLength == 6, let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) {
+                    let macStart = dataOffset + nameLength
+                    if macStart + 6 <= sdlLen {
+                        let ptr = rawPtr.assumingMemoryBound(to: UInt8.self).advanced(by: macStart)
+                        let lut: [UInt8] = Array("0123456789abcdef".utf8)
+                        let mac = String(unsafeUninitializedCapacity: 17) { dst in
+                            var pos = 0
+                            for i in 0..<6 {
+                                if i > 0 {
+                                    dst[pos] = 0x3A // ':'
+                                    pos += 1
+                                }
+                                let b = Int(ptr[i])
+                                dst[pos] = lut[b >> 4]
+                                dst[pos + 1] = lut[b & 0x0F]
+                                pos += 2
+                            }
+                            return pos
+                        }
+                        if !mac.isEmpty {
+                            entry.mac = mac
+                        }
                     }
                 }
 

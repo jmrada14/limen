@@ -88,7 +88,7 @@ public struct ProbeSample: Hashable, Sendable, Codable {
     public let succeeded: Bool
     public let error: String?
 
-    public init(sequence: Int, rttMs: Double? = nil, succeeded: Bool, error: String? = nil) {
+    nonisolated public init(sequence: Int, rttMs: Double? = nil, succeeded: Bool, error: String? = nil) {
         self.sequence = sequence
         self.rttMs = rttMs
         self.succeeded = succeeded
@@ -111,7 +111,7 @@ public struct LatencyProbeResult: Hashable, Sendable, Codable {
     public let maxMs: Double?
     public let jitterMs: Double?
 
-    public init(
+    nonisolated public init(
         target: String,
         resolvedAddress: String? = nil,
         port: UInt16? = nil,
