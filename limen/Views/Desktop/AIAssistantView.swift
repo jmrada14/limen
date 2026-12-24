@@ -12,6 +12,8 @@ struct AIAssistantView: View {
     let desktopStore: LimenDesktopStore
     @ObservedObject var packetStore: PacketAnalyzerStore
     @State private var inputText = ""
+    @State private var pendingAction: ProposedDefenseAction?
+    @State private var actionFeedback: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,6 +24,9 @@ struct AIAssistantView: View {
                     color: assistant.availability.isAvailable ? .green : .orange
                 )
                 StatusPill(text: "LOCAL TELEMETRY", color: .cyan)
+                if assistant.availability.isAvailable {
+                    StatusPill(text: "7 LIVE TOOLS", color: .purple)
+                }
                 if !packetStore.allPackets.isEmpty {
                     StatusPill(text: "PCAP (\(packetStore.allPackets.count) PKTS)", color: .indigo)
                 }
@@ -78,6 +83,20 @@ struct AIAssistantView: View {
                 }
             }
 
+            if let feedback = actionFeedback {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text(feedback).font(.caption)
+                    Spacer()
+                    Button("Dismiss") { actionFeedback = nil }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.08))
+            }
+
             if let err = assistant.errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -131,6 +150,23 @@ struct AIAssistantView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             assistant.prewarmIfAvailable()
+        }
+        .alert(
+            pendingAction?.label ?? "Confirm Containment Action",
+            isPresented: Binding(
+                get: { pendingAction != nil },
+                set: { if !$0 { pendingAction = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { pendingAction = nil }
+            Button("Execute", role: .destructive) {
+                if let action = pendingAction {
+                    pendingAction = nil
+                    executeProposedAction(action)
+                }
+            }
+        } message: {
+            Text(pendingAction?.detail ?? "")
         }
     }
 
@@ -210,7 +246,26 @@ struct AIAssistantView: View {
                     .padding(7)
                     .background(Color.accentColor.opacity(0.12), in: Circle())
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !msg.usedTools.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach(msg.usedTools, id: \.self) { toolName in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "wrench.and.screwdriver.fill")
+                                            .font(.system(size: 8))
+                                        Text(verbatim: toolName)
+                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.purple)
+                                }
+                            }
+                        }
+                    }
+
                     if msg.content.isEmpty && assistant.isGenerating {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
@@ -232,6 +287,27 @@ struct AIAssistantView: View {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if !msg.proposedActions.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Recommended Actions (requires approval)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(msg.proposedActions) { action in
+                                        Button {
+                                            pendingAction = action
+                                        } label: {
+                                            Label(action.label, systemImage: action.icon)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -251,5 +327,24 @@ struct AIAssistantView: View {
         let q = inputText
         inputText = ""
         assistant.send(question: q, desktopStore: desktopStore, packetStore: packetStore)
+    }
+
+    private func executeProposedAction(_ action: ProposedDefenseAction) {
+        switch action.kind {
+        case .blockIP(let ip):
+            desktopStore.requestBlockIP(ip, duration: .oneHour, reason: "Approved from Limen AI playbook")
+            actionFeedback = "Prepared PF block for \(ip)."
+        case .shieldPort(let port, let proto):
+            desktopStore.requestShieldPort(port, proto: proto, duration: .oneHour, reason: "Approved from Limen AI playbook")
+            actionFeedback = "Prepared LAN shield for :\(port)/\(proto)."
+        case .suspendProcess(let pid, _):
+            actionFeedback = desktopStore.suspendProcess(pid: pid, reason: "Approved from Limen AI playbook")
+        case .scanProcess(let pid, _):
+            Task {
+                if let report = await desktopStore.scanProcessBinary(pid: pid) {
+                    actionFeedback = "IOC Scan complete: risk \(report.riskScore)/100 (\(report.matchedSignatures.count) signature hit(s))."
+                }
+            }
+        }
     }
 }
