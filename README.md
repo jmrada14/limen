@@ -1,164 +1,133 @@
 # Limen
 
-A lightweight macOS menubar application for real-time system monitoring. Limen provides visibility into running processes, network connections, and open ports with built-in anomaly detection to help identify unusual system behavior.
+A fast, lightweight system monitoring suite for macOS (menu bar app + native CLI) and Linux (native CLI). Limen monitors running processes, network connections, interfaces, and open ports with safety-guarded process termination and built-in anomaly detection.
 
 ## Features
 
-### Process Monitoring
-- View all running processes sorted by CPU or memory usage
-- See process details including PID, user, CPU%, memory usage, and thread count
-- Terminate or force-quit processes with safety checks for critical system processes
-- Process tree visualization showing parent-child relationships
+### Native `limen` CLI & Interactive Port Killer (`limen kp`)
+- **`limen kp`** (alias `kill-port`): Interactive full-screen multi-select port killer showing port, protocol, state, address, PID, process name, user, CPU%, memory, active connection count, safety classification, and service name. Includes a live bottom inspector pane displaying full endpoint, PPID, uptime, thread count, executable path/command line, safety details, and sibling ports sharing the same PID.
+  - Multi-select ports with `Space` (or `a` for all closable non-system ports), live filter with `/`, toggle `SIGTERM (-15)` / `SIGKILL (-9)` with `f`, toggle listening/all with `l`, refresh with `r`, and press `Enter` to terminate (deduplicated by PID).
+  - Critical system ports are locked and skipped automatically; system ports trigger an inline confirmation warning.
+  - Direct non-interactive mode: `limen kp 3000 8080 -y`.
+- **`limen ports`**: `list` (default), `info <port>`, `close <ports...>` (including `--all-non-critical`).
+- **`limen ps`**: `list` (default, with `--sample` two-point CPU% and `--tree`), `info <pid>`, `kill <pids...>`.
+- **`limen net`**: `connections` (default, with optional `--resolve`), `interfaces`, `stats` (with `--watch`).
+- **`limen status`**: Overview dashboard of processes, listening ports, network stats, and anomalies (`--watch`, `--json`).
+- **`limen anomalies`**: Stateless instant checks on sample 1 plus multi-sample baseline spike detection (`--samples`, `--watch`, `--json`).
+- **`--json` support**: Deterministic sorted-key JSON output on every subcommand for scripting.
 
-### Network Monitoring
-- Monitor active network connections (TCP/UDP, IPv4/IPv6)
-- View connection states (ESTABLISHED, LISTEN, TIME_WAIT, etc.)
-- Track bytes in/out and throughput per second
-- List network interfaces with IP addresses and statistics
+### macOS Menu Bar App
+- View running processes sorted by CPU or memory usage
+- Monitor active network connections (TCP/UDP, IPv4/IPv6) and throughput
+- List listening ports and close individual or bulk non-critical ports
+- Built-in safety protection for critical system processes and ports
 
-### Port Management
-- List all listening ports with associated processes
-- Close ports by terminating the process using them
-- Bulk close non-critical ports
-- Safety classification prevents closing system-critical ports
+### Performance & Accuracy Architecture
+- **Unified `SocketSnapshotService`**: Single TTL-cached socket scan replaces redundant `lsof` invocations — using machine-readable `lsof -i -n -P +c 0 -F pufcnPtT` on macOS (no truncated process names, no regexes) and zero-subprocess `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/[pid]/fd` scanning on Linux.
+- **Zero-Subprocess Interface Stats**: Reads `if_data` directly from `getifaddrs` (`AF_LINK`) on macOS and `/proc/net/dev` + `/sys/class/net` on Linux — eliminating `netstat -ib` entirely.
+- **Cached Process Metadata & Real CPU%**: Caches static process metadata (`name`, `path`, `command`) by `(pid, startToken)` and computes true delta CPU% between samples (with lifetime average fallback on cold start).
+- **Deadlock-Free `SubprocessRunner`**: Drains stdout before `waitUntilExit()` to avoid >64KB pipe buffer deadlocks.
 
-### Anomaly Detection
-Limen continuously monitors system activity and alerts on:
+## Building and Installing the CLI
 
-**Process Anomalies**
-- CPU and memory spikes compared to baseline
-- Unusual or suspicious processes
-- Rapid process spawning
-- Zombie processes
-
-**Network Anomalies**
-- Traffic spikes above normal baseline
-- Connection floods from a single process
-- Connections to known suspicious ports
-
-**Port Anomalies**
-- Newly opened listening ports
-- Non-system processes on privileged ports (< 1024)
-- Activity on known backdoor ports
-
-## Architecture
-
-Limen is built with a modular, protocol-driven architecture:
-
-```
-┌─────────────────────────────────┐
-│     UI Layer (SwiftUI)          │
-│     MenuBar + Popover           │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│     LimenMonitor                │
-│     Observable State            │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│     LimenCore                   │
-│     Main Facade                 │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│     Providers                   │
-│  Process │ Network │ Port       │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│     Anomaly Detection           │
-│     Baselines + Analysis        │
-└─────────────────────────────────┘
-```
-
-## Requirements
-
-- macOS 13.0 or later
-- Xcode 15.0 or later
-
-## Building and Running
-
-### Clone the Repository
+Requires Swift 5.10+ on macOS 13+ or Linux (Ubuntu 24.04+).
 
 ```bash
-git clone https://github.com/yourusername/limen.git
+git clone https://github.com/jmrada14/limen.git
 cd limen
+
+# Build release binary
+swift build -c release
+
+# Optional: install onto PATH
+cp .build/release/limen /usr/local/bin/limen
 ```
 
-### Build with Xcode
+Run tests:
 
-1. Open the project in Xcode:
-   ```bash
-   open limen.xcodeproj
-   ```
+```bash
+swift test
+```
 
-2. Select the `limen` scheme and your Mac as the destination.
+## CLI Examples
 
-3. Build and run with `Cmd + R`.
+```bash
+# Interactive multi-select port killer (listening ports)
+limen kp
 
-### Build from Command Line
+# Include established/bound ports and pre-filter
+limen kp --all -q node
+
+# Kill specific ports directly with SIGKILL without prompting
+limen kp 3000 8080 --force --yes
+
+# List listening ports sorted by memory as JSON
+limen ports --sort memory --json
+
+# Sample live CPU% across top 15 processes
+limen ps --sample --limit 15
+
+# Show process tree
+limen ps --tree
+
+# Inspect active connections or interfaces
+limen net connections --state ESTABLISHED
+limen net interfaces --up-only
+
+# Watch live system status
+limen status --watch
+
+# Run 5-sample anomaly scan including baseline spike checks
+limen anomalies --samples 5 --interval 1
+```
+
+## Building the macOS Menu Bar App
+
+Open `limen.xcodeproj` in Xcode 15+ and run the `limen` scheme, or build from the command line:
 
 ```bash
 xcodebuild -scheme limen -destination 'platform=macOS' build
 ```
 
-The built application will be in:
-```
-~/Library/Developer/Xcode/DerivedData/limen-*/Build/Products/Debug/limen.app
-```
-
-### Running the App
-
-After building, Limen appears as a network icon in your menubar. Click it to open the monitoring popover.
-
 ## Project Structure
 
 ```
 limen/
-├── Core/
-│   ├── LimenCore.swift           # Main facade and LimenMonitor
-│   ├── ProcessSafety.swift       # Process safety classification
-│   ├── PortSafety.swift          # Port safety classification
-│   ├── Models/
-│   │   └── Anomaly.swift         # Anomaly detection models
-│   ├── Protocols/
-│   │   ├── ProcessProviding.swift
-│   │   ├── NetworkProviding.swift
-│   │   ├── PortProviding.swift
-│   │   └── AnomalyProviding.swift
-│   ├── Providers/
-│   │   ├── ProcessProvider.swift  # libproc-based implementation
-│   │   ├── NetworkProvider.swift  # lsof/netstat implementation
-│   │   └── PortProvider.swift
-│   └── Services/
-│       └── AnomalyDetectionService.swift
-├── Views/
-│   ├── PopoverContentView.swift
-│   ├── KillConfirmationView.swift
-│   ├── PortCloseConfirmationView.swift
-│   └── BulkCloseConfirmationView.swift
-└── limenApp.swift                # App entry point
+├── Package.swift                 # Shared Swift Package (LimenCore + limen CLI + tests)
+├── limen/
+│   ├── Core/                     # Shared cross-platform monitoring library (LimenCore)
+│   │   ├── LimenCore.swift       # Main facade and LimenMonitor (Combine/macOS)
+│   │   ├── ProcessSafety.swift   # Process safety classification
+│   │   ├── PortSafety.swift      # Port safety classification
+│   │   ├── Models/
+│   │   │   ├── Anomaly.swift
+│   │   │   └── DetailedPort.swift
+│   │   ├── Protocols/
+│   │   │   ├── ProcessProviding.swift
+│   │   │   ├── NetworkProviding.swift
+│   │   │   ├── PortProviding.swift
+│   │   │   └── AnomalyProviding.swift
+│   │   ├── Providers/
+│   │   │   ├── ProcessProvider.swift      # libproc (macOS) / /proc (Linux)
+│   │   │   ├── NetworkProvider.swift      # getifaddrs/if_data (macOS) / /proc/net/dev (Linux)
+│   │   │   └── PortProvider.swift
+│   │   └── Services/
+│   │       ├── AnomalyDetectionService.swift
+│   │       ├── SocketSnapshotService.swift
+│   │       └── SubprocessRunner.swift
+│   ├── Views/                    # macOS SwiftUI menu bar UI
+│   └── limenApp.swift
+├── Sources/
+│   ├── LimenCLICore/             # Testable CLI commands, ANSI/table/JSON helpers, kp TUI
+│   └── LimenCLI/Main.swift       # Executable @main entry point (`limen`)
+└── Tests/LimenTests/             # Unit and live integration tests
 ```
 
 ## Safety Features
 
-Limen includes multiple safety mechanisms to prevent accidental system damage:
-
-- **Critical Process Protection**: Cannot kill kernel_task, launchd, WindowServer, or other essential processes
-- **System Process Warnings**: Requires confirmation before terminating system processes
-- **Port Safety Levels**: Classifies ports as Critical, System, Important, Normal, or Ephemeral
-- **Defense in Depth**: Safety checks at validation, execution, and confirmation stages
-
-## Configuration
-
-Access settings via the menubar icon > Settings, or press `Cmd + ,`:
-
-- **General**: Launch at login
-- **Processes**: Refresh interval (1-10 seconds)
-- **Network**: Monitor all connections toggle
-
-Anomaly detection thresholds can be configured programmatically through `AnomalyDetectionConfig`.
+- **Critical Process & Port Protection**: Blocks killing `kernel_task`, `launchd`, `systemd`, `WindowServer`, SSH (22), DNS (53), and other critical daemons.
+- **System Service Warnings**: Requires explicit confirmation before terminating system-level processes or ports.
+- **PID Deduplication**: Closing multiple selected ports owned by the same PID sends a single termination signal.
 
 ## License
 

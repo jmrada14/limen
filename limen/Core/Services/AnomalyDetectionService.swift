@@ -7,6 +7,11 @@
 //
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Service for detecting anomalies across system resources
 public final class AnomalyDetectionService: @unchecked Sendable {
@@ -73,20 +78,20 @@ public final class AnomalyDetectionService: @unchecked Sendable {
         sampleCount += 1
         var detectedAnomalies: [Anomaly] = []
 
-        // Update baselines
+        // Always run stateless rule-based anomaly checks starting on sample 1.
+        // Detect BEFORE updating baselines so sudden spikes are measured against
+        // prior history instead of contaminating the mean and standard deviation.
+        let hasBaseline = sampleCount >= config.minSamplesForBaseline
+
+        // Detect anomalies
+        detectedAnomalies.append(contentsOf: detectProcessAnomalies(processes, includeBaselineChecks: hasBaseline))
+        detectedAnomalies.append(contentsOf: detectNetworkAnomalies(connections, stats: networkStats, includeBaselineChecks: hasBaseline))
+        detectedAnomalies.append(contentsOf: detectPortAnomalies(ports, includeBaselineChecks: hasBaseline))
+
+        // Update baselines after detection
         updateProcessBaselines(processes)
         updateNetworkBaseline(networkStats, connectionCount: connections.count)
         portBaseline.update(ports: ports)
-
-        // Only detect anomalies after minimum baseline samples
-        guard sampleCount >= config.minSamplesForBaseline else {
-            return []
-        }
-
-        // Detect anomalies
-        detectedAnomalies.append(contentsOf: detectProcessAnomalies(processes))
-        detectedAnomalies.append(contentsOf: detectNetworkAnomalies(connections, stats: networkStats))
-        detectedAnomalies.append(contentsOf: detectPortAnomalies(ports))
 
         // Update active anomalies
         activeAnomalies = detectedAnomalies
@@ -154,26 +159,28 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 
     // MARK: - Process Anomaly Detection
 
-    private func detectProcessAnomalies(_ processes: [Process]) -> [Anomaly] {
+    private func detectProcessAnomalies(_ processes: [Process], includeBaselineChecks: Bool) -> [Anomaly] {
         var anomalies: [Anomaly] = []
 
         for process in processes {
-            // CPU spike detection
-            if let cpuAnomaly = detectCpuSpike(process) {
-                anomalies.append(cpuAnomaly)
+            if includeBaselineChecks {
+                // CPU spike detection
+                if let cpuAnomaly = detectCpuSpike(process) {
+                    anomalies.append(cpuAnomaly)
+                }
+
+                // Memory spike detection
+                if let memoryAnomaly = detectMemorySpike(process) {
+                    anomalies.append(memoryAnomaly)
+                }
             }
 
-            // Memory spike detection
-            if let memoryAnomaly = detectMemorySpike(process) {
-                anomalies.append(memoryAnomaly)
-            }
-
-            // Unusual process detection
+            // Unusual process detection (stateless)
             if let unusualAnomaly = detectUnusualProcess(process) {
                 anomalies.append(unusualAnomaly)
             }
 
-            // Zombie process detection
+            // Zombie process detection (stateless)
             if process.status == .zombie {
                 anomalies.append(Anomaly(
                     type: .zombieProcess,
@@ -192,17 +199,19 @@ public final class AnomalyDetectionService: @unchecked Sendable {
             }
         }
 
-        // Rapid process spawn detection
-        let currentPids = Set(processes.map { $0.id })
-        let newPids = currentPids.subtracting(previousPids)
-        if newPids.count > config.processSpawnRate {
-            anomalies.append(Anomaly(
-                type: .processSpawn,
-                severity: .medium,
-                title: "Rapid Process Spawning",
-                description: "\(newPids.count) new processes spawned since last check",
-                details: .none
-            ))
+        // Rapid process spawn detection (delta-based)
+        if includeBaselineChecks {
+            let currentPids = Set(processes.map { $0.id })
+            let newPids = currentPids.subtracting(previousPids)
+            if newPids.count > config.processSpawnRate {
+                anomalies.append(Anomaly(
+                    type: .processSpawn,
+                    severity: .medium,
+                    title: "Rapid Process Spawning",
+                    description: "\(newPids.count) new processes spawned since last check",
+                    details: .none
+                ))
+            }
         }
 
         return anomalies
@@ -301,8 +310,16 @@ public final class AnomalyDetectionService: @unchecked Sendable {
         // Check for suspicious characteristics
         var suspiciousReasons: [String] = []
 
+        // Skip kernel threads on Linux (they never have an executable path).
+        let isLinuxKernelThread = process.parentId == 2 || name == "kthreadd"
+        #if os(Linux)
+        let isUnprivilegedForeignProc = geteuid() != 0 && process.userId != geteuid()
+        #else
+        let isUnprivilegedForeignProc = false
+        #endif
+
         // Process with no path (could be hidden)
-        if process.path == nil {
+        if process.path == nil && !isLinuxKernelThread && !isUnprivilegedForeignProc {
             suspiciousReasons.append("no executable path")
         }
 
@@ -317,11 +334,13 @@ public final class AnomalyDetectionService: @unchecked Sendable {
             }
         }
 
-        // Process with suspicious name patterns
-        let suspiciousPatterns = ["nc", "ncat", "netcat", "socat", "reverse", "shell", "backdoor", "exploit", "payload"]
-        for pattern in suspiciousPatterns {
-            if name.contains(pattern) {
-                suspiciousReasons.append("suspicious name pattern '\(pattern)'")
+        // Process with suspicious name patterns matched on token boundaries
+        // (avoids matching substrings like 'nc' inside 'cmdlauncher' or 'sync_wq').
+        let suspiciousPatterns: Set<String> = ["nc", "ncat", "netcat", "socat", "reverse", "shell", "backdoor", "exploit", "payload"]
+        let tokens = name.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        for token in tokens {
+            if suspiciousPatterns.contains(token) {
+                suspiciousReasons.append("suspicious name pattern '\(token)'")
                 break
             }
         }
@@ -347,45 +366,47 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 
     // MARK: - Network Anomaly Detection
 
-    private func detectNetworkAnomalies(_ connections: [NetworkConnection], stats: NetworkStats?) -> [Anomaly] {
+    private func detectNetworkAnomalies(_ connections: [NetworkConnection], stats: NetworkStats?, includeBaselineChecks: Bool) -> [Anomaly] {
         var anomalies: [Anomaly] = []
 
-        // Traffic spike detection
-        if let stats = stats {
-            if let trafficAnomaly = detectTrafficSpike(stats) {
-                anomalies.append(trafficAnomaly)
+        if includeBaselineChecks {
+            // Traffic spike detection
+            if let stats = stats {
+                if let trafficAnomaly = detectTrafficSpike(stats) {
+                    anomalies.append(trafficAnomaly)
+                }
             }
-        }
 
-        // Connection flood detection
-        var connectionsByProcess: [String: [NetworkConnection]] = [:]
-        for conn in connections {
-            if let name = conn.processName {
-                connectionsByProcess[name, default: []].append(conn)
+            // Connection flood detection
+            var connectionsByProcess: [String: [NetworkConnection]] = [:]
+            for conn in connections {
+                if let name = conn.processName {
+                    connectionsByProcess[name, default: []].append(conn)
+                }
             }
-        }
 
-        for (processName, conns) in connectionsByProcess {
-            if conns.count > config.connectionFloodThreshold {
-                let previousCount = previousConnectionsByProcess[processName] ?? 0
-                // Only alert if significant increase
-                if conns.count > previousCount + 20 {
-                    anomalies.append(Anomaly(
-                        type: .connectionFlood,
-                        severity: .high,
-                        title: "Connection Flood: \(processName)",
-                        description: "\(processName) has \(conns.count) active connections",
-                        details: .network(NetworkAnomalyDetails(
-                            connectionCount: conns.count,
-                            processName: processName
-                        )),
-                        relatedPid: conns.first?.pid
-                    ))
+            for (processName, conns) in connectionsByProcess {
+                if conns.count > config.connectionFloodThreshold {
+                    let previousCount = previousConnectionsByProcess[processName] ?? 0
+                    // Only alert if significant increase
+                    if conns.count > previousCount + 20 {
+                        anomalies.append(Anomaly(
+                            type: .connectionFlood,
+                            severity: .high,
+                            title: "Connection Flood: \(processName)",
+                            description: "\(processName) has \(conns.count) active connections",
+                            details: .network(NetworkAnomalyDetails(
+                                connectionCount: conns.count,
+                                processName: processName
+                            )),
+                            relatedPid: conns.first?.pid
+                        ))
+                    }
                 }
             }
         }
 
-        // Suspicious connection detection
+        // Suspicious connection detection (stateless)
         for conn in connections {
             if let suspiciousAnomaly = detectSuspiciousConnection(conn) {
                 anomalies.append(suspiciousAnomaly)
@@ -456,12 +477,12 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 
     // MARK: - Port Anomaly Detection
 
-    private func detectPortAnomalies(_ ports: [Port]) -> [Anomaly] {
+    private func detectPortAnomalies(_ ports: [Port], includeBaselineChecks: Bool) -> [Anomaly] {
         var anomalies: [Anomaly] = []
 
         for port in ports {
-            // New listening port detection
-            if config.alertOnNewListeningPorts && port.state == .listening {
+            // New listening port detection (baseline-relative)
+            if includeBaselineChecks && config.alertOnNewListeningPorts && port.state == .listening {
                 if portBaseline.isNewPort(port.number, protocol: port.protocol.rawValue) {
                     let severity: AnomalySeverity = port.number < config.privilegedPortThreshold ? .high : .medium
 

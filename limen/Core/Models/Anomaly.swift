@@ -83,7 +83,7 @@ public enum AnomalyType: String, Codable, Sendable {
 // MARK: - Anomaly Model
 
 /// Represents a detected anomaly in the system
-public struct Anomaly: Identifiable, Hashable, Sendable {
+public struct Anomaly: Identifiable, Hashable, Sendable, Codable {
     public let id: UUID
     public let type: AnomalyType
     public let severity: AnomalySeverity
@@ -123,7 +123,7 @@ public struct Anomaly: Identifiable, Hashable, Sendable {
 }
 
 /// Additional details specific to anomaly type
-public enum AnomalyDetails: Hashable, Sendable {
+public enum AnomalyDetails: Hashable, Sendable, Codable {
     case none
     case process(ProcessAnomalyDetails)
     case network(NetworkAnomalyDetails)
@@ -131,7 +131,7 @@ public enum AnomalyDetails: Hashable, Sendable {
 }
 
 /// Details for process-related anomalies
-public struct ProcessAnomalyDetails: Hashable, Sendable {
+public struct ProcessAnomalyDetails: Hashable, Sendable, Codable {
     public let processName: String
     public let pid: Int32
     public let currentValue: Double
@@ -150,7 +150,7 @@ public struct ProcessAnomalyDetails: Hashable, Sendable {
 }
 
 /// Details for network-related anomalies
-public struct NetworkAnomalyDetails: Hashable, Sendable {
+public struct NetworkAnomalyDetails: Hashable, Sendable, Codable {
     public let bytesPerSecond: Double
     public let baselineBytesPerSecond: Double
     public let connectionCount: Int
@@ -169,7 +169,7 @@ public struct NetworkAnomalyDetails: Hashable, Sendable {
 }
 
 /// Details for port-related anomalies
-public struct PortAnomalyDetails: Hashable, Sendable {
+public struct PortAnomalyDetails: Hashable, Sendable, Codable {
     public let port: UInt16
     public let `protocol`: String
     public let processName: String?
@@ -379,7 +379,7 @@ public struct AnomalyDetectionConfig: Sendable {
 // MARK: - Anomaly Summary
 
 /// Summary of current anomalies for quick display
-public struct AnomalySummary: Sendable {
+public struct AnomalySummary: Sendable, Codable {
     public let total: Int
     public let critical: Int
     public let high: Int

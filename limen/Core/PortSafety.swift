@@ -8,7 +8,7 @@
 import Foundation
 
 /// Safety level for a port - combines port importance with process safety
-public enum PortSafetyLevel: Int, Comparable, Sendable {
+public enum PortSafetyLevel: Int, Comparable, Sendable, Codable {
     /// Critical system port - killing will break core system functionality
     case critical = 0
 
@@ -40,7 +40,7 @@ public enum PortSafetyLevel: Int, Comparable, Sendable {
 }
 
 /// Result of attempting to close a port
-public enum PortCloseResult: Sendable {
+public enum PortCloseResult: Sendable, Codable {
     case success
     case blocked(reason: String)
     case requiresConfirmation(level: PortSafetyLevel, message: String, processName: String?)
@@ -91,6 +91,9 @@ public struct PortSafety: Sendable {
         "cupsd",
         "sshd",
         "coreaudiod",
+        "systemd-resolve",
+        "systemd-resolved",
+        "dnsmasq",
     ]
 
     // MARK: - Classification
@@ -272,7 +275,7 @@ public extension Port {
             port: number,
             processName: processName,
             processPid: pid,
-            processUserId: nil  // We don't have this in Port, will use process lookup
+            processUserId: userId
         )
     }
 
@@ -287,7 +290,7 @@ public extension Port {
             port: number,
             processName: processName,
             processPid: pid,
-            processUserId: nil,
+            processUserId: userId,
             force: force
         )
     }
