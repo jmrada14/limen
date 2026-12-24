@@ -625,6 +625,22 @@ public final class AnomalyDetectionService: @unchecked Sendable {
 // MARK: - Convenience Extensions
 
 extension AnomalyDetectionService {
+    /// Returns true if a listening/bind address is exposed beyond loopback (e.g. `*`, `0.0.0.0`, `::`, or a non-loopback IP).
+    nonisolated public static func isLANExposedAddress(_ address: String) -> Bool {
+        let trimmed = address
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !trimmed.isEmpty else { return false }
+        if trimmed == "*" || trimmed == "0.0.0.0" || trimmed == "::" {
+            return true
+        }
+        if trimmed == "localhost" || trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.hasPrefix("127.") || trimmed == "::ffff:127.0.0.1" {
+            return false
+        }
+        return true
+    }
+
     /// Check if a specific process is anomalous
     public func isProcessAnomalous(_ pid: Int32) -> Bool {
         lock.lock()
