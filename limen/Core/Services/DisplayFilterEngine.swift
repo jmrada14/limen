@@ -21,7 +21,11 @@ public enum DisplayFilterError: Error, LocalizedError, Sendable {
 
 public enum PacketFieldExtractor {
     public static func values(for fieldKey: String, in packet: DissectedPacket) -> [String] {
-        let key = fieldKey.lowercased()
+        valuesNormalized(forLowerKey: fieldKey.lowercased(), in: packet)
+    }
+
+    /// Fast path for pre-lowercased field keys (used by compiled DisplayFilter ASTs).
+    static func valuesNormalized(forLowerKey key: String, in packet: DissectedPacket) -> [String] {
         switch key {
         case "ip.addr", "ipv6.addr", "addr":
             return [packet.source, packet.destination]
@@ -65,7 +69,7 @@ public enum PacketFieldExtractor {
     private static func lookupLayerField(_ key: String, in packet: DissectedPacket) -> [String] {
         var found: [String] = []
         for layer in packet.layers {
-            for field in layer.fields where field.key.lowercased() == key {
+            for field in layer.fields where field.key == key {
                 found.append(field.value)
             }
         }
@@ -121,7 +125,7 @@ private enum FilterOp: Sendable {
 }
 
 private enum SetMember: Sendable {
-    case exact(String)
+    case exact(String) // pre-lowercased
     case range(Double, Double)
 }
 
@@ -129,9 +133,9 @@ private indirect enum FilterNode: Sendable {
     case or(FilterNode, FilterNode)
     case and(FilterNode, FilterNode)
     case not(FilterNode)
-    case bare(String)
+    case bare(String) // pre-lowercased
     case rawContains(needle: [UInt8])
-    case compare(field: String, op: FilterOp, value: String)
+    case compare(field: String, op: FilterOp, targetLower: String, targetNumber: Double?)
     case inSet(field: String, members: [SetMember])
 }
 
@@ -170,29 +174,28 @@ public struct DisplayFilter: Sendable {
             return eval(lhs, packet: packet) && eval(rhs, packet: packet)
         case .not(let inner):
             return !eval(inner, packet: packet)
-        case .bare(let ident):
-            let low = ident.lowercased()
+        case .bare(let low):
             if packet.topProtocol.lowercased() == low { return true }
-            if packet.layers.contains(where: { $0.protocolId.lowercased() == low }) { return true }
-            let vals = PacketFieldExtractor.values(for: low, in: packet)
+            if packet.layers.contains(where: { $0.protocolId == low }) { return true }
+            let vals = PacketFieldExtractor.valuesNormalized(forLowerKey: low, in: packet)
             return vals.contains { v in
                 let lv = v.trimmingCharacters(in: .whitespaces).lowercased()
                 return !lv.isEmpty && lv != "0" && lv != "false"
             }
         case .rawContains(let needle):
             return PacketParallelEngine.simdContains(haystack: packet.rawBytes, needle: needle, caseInsensitiveASCII: true)
-        case .compare(let field, let op, let target):
-            let vals = PacketFieldExtractor.values(for: field, in: packet)
+        case .compare(let field, let op, let targetLower, let targetNumber):
+            let vals = PacketFieldExtractor.valuesNormalized(forLowerKey: field, in: packet)
             guard !vals.isEmpty else {
                 if case .ne = op { return true }
                 return false
             }
             if case .ne = op {
-                return vals.allSatisfy { !compareSingle($0, op: .eq, target: target) }
+                return vals.allSatisfy { !compareSingle($0, op: .eq, targetLower: targetLower, targetNumber: targetNumber) }
             }
-            return vals.contains { compareSingle($0, op: op, target: target) }
+            return vals.contains { compareSingle($0, op: op, targetLower: targetLower, targetNumber: targetNumber) }
         case .inSet(let field, let members):
-            let vals = PacketFieldExtractor.values(for: field, in: packet)
+            let vals = PacketFieldExtractor.valuesNormalized(forLowerKey: field, in: packet)
             guard !vals.isEmpty else { return false }
             for val in vals {
                 let lowVal = val.lowercased()
@@ -200,7 +203,7 @@ public struct DisplayFilter: Sendable {
                 for member in members {
                     switch member {
                     case .exact(let s):
-                        if lowVal == s.lowercased() { return true }
+                        if lowVal == s { return true }
                     case .range(let lo, let hi):
                         if let n = numVal, n >= lo && n <= hi { return true }
                     }
@@ -210,36 +213,37 @@ public struct DisplayFilter: Sendable {
         }
     }
 
-    private func compareSingle(_ actual: String, op: FilterOp, target: String) -> Bool {
+    private func compareSingle(_ actual: String, op: FilterOp, targetLower: String, targetNumber: Double?) -> Bool {
         switch op {
         case .eq:
-            if actual.lowercased() == target.lowercased() { return true }
-            if let a = parseNumber(actual), let b = parseNumber(target) { return a == b }
+            if actual == targetLower || actual.lowercased() == targetLower { return true }
+            if let b = targetNumber, let a = Self.parseNumber(actual) { return a == b }
             return false
         case .ne:
-            return !compareSingle(actual, op: .eq, target: target)
+            return !compareSingle(actual, op: .eq, targetLower: targetLower, targetNumber: targetNumber)
         case .lt:
-            if let a = parseNumber(actual), let b = parseNumber(target) { return a < b }
-            return actual.lowercased() < target.lowercased()
+            if let b = targetNumber, let a = Self.parseNumber(actual) { return a < b }
+            return actual.lowercased() < targetLower
         case .le:
-            if let a = parseNumber(actual), let b = parseNumber(target) { return a <= b }
-            return actual.lowercased() <= target.lowercased()
+            if let b = targetNumber, let a = Self.parseNumber(actual) { return a <= b }
+            return actual.lowercased() <= targetLower
         case .gt:
-            if let a = parseNumber(actual), let b = parseNumber(target) { return a > b }
-            return actual.lowercased() > target.lowercased()
+            if let b = targetNumber, let a = Self.parseNumber(actual) { return a > b }
+            return actual.lowercased() > targetLower
         case .ge:
-            if let a = parseNumber(actual), let b = parseNumber(target) { return a >= b }
-            return actual.lowercased() >= target.lowercased()
+            if let b = targetNumber, let a = Self.parseNumber(actual) { return a >= b }
+            return actual.lowercased() >= targetLower
         case .contains:
-            return actual.lowercased().contains(target.lowercased())
+            return actual.lowercased().contains(targetLower)
         case .matches(let regex):
             return regex.matches(actual)
         }
     }
 
-    private func parseNumber(_ s: String) -> Double? {
+    fileprivate static func parseNumber(_ s: String) -> Double? {
         let trimmed = s.trimmingCharacters(in: .whitespaces)
-        if trimmed.lowercased().hasPrefix("0x"), let hex = UInt64(trimmed.dropFirst(2), radix: 16) {
+        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"),
+           let hex = UInt64(trimmed.dropFirst(2), radix: 16) {
             return Double(hex)
         }
         return Double(trimmed)
@@ -422,6 +426,8 @@ public struct DisplayFilter: Sendable {
                 throw DisplayFilterError.syntaxError("Expected field or protocol name near '\(tok.raw)' at position \(tok.pos).")
             }
 
+            let lowField = field.lowercased()
+
             switch current.kind {
             case .eq, .ne, .lt, .le, .gt, .ge, .contains, .matches:
                 let opTok = advance()
@@ -434,7 +440,6 @@ public struct DisplayFilter: Sendable {
                     throw DisplayFilterError.syntaxError("Expected value after '\(opTok.raw)' at position \(valTok.pos).")
                 }
 
-                let lowField = field.lowercased()
                 if case .contains = opTok.kind, (lowField == "frame" || lowField == "raw") {
                     return .rawContains(needle: Array(value.utf8))
                 }
@@ -457,7 +462,12 @@ public struct DisplayFilter: Sendable {
                 default:
                     throw DisplayFilterError.syntaxError("Unexpected operator '\(opTok.raw)'.")
                 }
-                return .compare(field: field, op: op, value: value)
+                return .compare(
+                    field: lowField,
+                    op: op,
+                    targetLower: value.lowercased(),
+                    targetNumber: DisplayFilter.parseNumber(value)
+                )
 
             case .inKw:
                 _ = advance()
@@ -483,7 +493,7 @@ public struct DisplayFilter: Sendable {
                         }
                         members.append(.range(min(lo, hi), max(lo, hi)))
                     } else {
-                        members.append(.exact(rawItem))
+                        members.append(.exact(rawItem.lowercased()))
                     }
                     if case .comma = current.kind {
                         _ = advance()
@@ -495,10 +505,10 @@ public struct DisplayFilter: Sendable {
                     }
                     throw DisplayFilterError.syntaxError("Expected ',' or '}' in set near '\(current.raw)'.")
                 }
-                return .inSet(field: field, members: members)
+                return .inSet(field: lowField, members: members)
 
             default:
-                return .bare(field)
+                return .bare(lowField)
             }
         }
     }

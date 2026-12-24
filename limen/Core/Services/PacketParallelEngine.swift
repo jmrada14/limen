@@ -142,36 +142,25 @@ public enum PacketParallelEngine {
 
         let chunkCount = min(cores, max(1, count / 128))
         let chunkSize = (count + chunkCount - 1) / chunkCount
-
-        let buffer = UnsafeMutablePointer<DissectedPacket?>.allocate(capacity: count)
-        buffer.initialize(repeating: nil, count: count)
-        defer {
-            buffer.deinitialize(count: count)
-            buffer.deallocate()
-        }
-
         let queue = DispatchQueue.global(qos: .userInitiated)
-        rawPackets.withUnsafeBufferPointer { srcPtr in
-            queue.sync {
-                DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIndex in
-                    let start = chunkIndex * chunkSize
-                    let end = min(count, start + chunkSize)
-                    guard start < end, let base = srcPtr.baseAddress else { return }
-                    for i in start..<end {
-                        buffer.advanced(by: i).pointee = PacketDissector.dissect(base[i])
+
+        return Array<DissectedPacket>(unsafeUninitializedCapacity: count) { outBuf, initializedCount in
+            let dstBase = outBuf.baseAddress!
+            rawPackets.withUnsafeBufferPointer { srcPtr in
+                let srcBase = srcPtr.baseAddress!
+                queue.sync {
+                    DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIndex in
+                        let start = chunkIndex * chunkSize
+                        let end = min(count, start + chunkSize)
+                        guard start < end else { return }
+                        for i in start..<end {
+                            dstBase.advanced(by: i).initialize(to: PacketDissector.dissect(srcBase[i]))
+                        }
                     }
                 }
             }
+            initializedCount = count
         }
-
-        var results: [DissectedPacket] = []
-        results.reserveCapacity(count)
-        for i in 0..<count {
-            if let pkt = buffer[i] {
-                results.append(pkt)
-            }
-        }
-        return results
     }
 
     // MARK: - SIMD16 Vectorized Byte Search (ARM NEON / x86 SSE)
@@ -205,21 +194,67 @@ public enum PacketParallelEngine {
             : needle
 
         return haystack.withUnsafeBytes { rawBuf -> Bool in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            guard let rawBase = rawBuf.baseAddress else { return false }
+            let base = rawBase.assumingMemoryBound(to: UInt8.self)
             let lastStart = hLen - nLen
-            let vecLimit = lastStart - 15
             var i = 0
 
             let vecLow = SIMD16<UInt8>(repeating: lowerFirst)
             let vecHigh = SIMD16<UInt8>(repeating: upperFirst)
 
+            // 4x unrolled 16-byte NEON/SSE loop (64 bytes per iteration) using unaligned vector loads.
+            let unrolledLimit = lastStart - 63
+            while i <= unrolledLimit {
+                let c0 = rawBase.loadUnaligned(fromByteOffset: i, as: SIMD16<UInt8>.self)
+                let c1 = rawBase.loadUnaligned(fromByteOffset: i + 16, as: SIMD16<UInt8>.self)
+                let c2 = rawBase.loadUnaligned(fromByteOffset: i + 32, as: SIMD16<UInt8>.self)
+                let c3 = rawBase.loadUnaligned(fromByteOffset: i + 48, as: SIMD16<UInt8>.self)
+
+                let m0 = hasCasePair ? ((c0 .== vecLow) .| (c0 .== vecHigh)) : (c0 .== vecLow)
+                let m1 = hasCasePair ? ((c1 .== vecLow) .| (c1 .== vecHigh)) : (c1 .== vecLow)
+                let m2 = hasCasePair ? ((c2 .== vecLow) .| (c2 .== vecHigh)) : (c2 .== vecLow)
+                let m3 = hasCasePair ? ((c3 .== vecLow) .| (c3 .== vecHigh)) : (c3 .== vecLow)
+
+                if any((m0 .| m1) .| (m2 .| m3)) {
+                    if any(m0) {
+                        for lane in 0..<16 where m0[lane] {
+                            let pos = i + lane
+                            if matchesAt(base: base, pos: pos, needle: normalizedNeedle, caseInsensitiveASCII: caseInsensitiveASCII) {
+                                return true
+                            }
+                        }
+                    }
+                    if any(m1) {
+                        for lane in 0..<16 where m1[lane] {
+                            let pos = i + 16 + lane
+                            if matchesAt(base: base, pos: pos, needle: normalizedNeedle, caseInsensitiveASCII: caseInsensitiveASCII) {
+                                return true
+                            }
+                        }
+                    }
+                    if any(m2) {
+                        for lane in 0..<16 where m2[lane] {
+                            let pos = i + 32 + lane
+                            if matchesAt(base: base, pos: pos, needle: normalizedNeedle, caseInsensitiveASCII: caseInsensitiveASCII) {
+                                return true
+                            }
+                        }
+                    }
+                    if any(m3) {
+                        for lane in 0..<16 where m3[lane] {
+                            let pos = i + 48 + lane
+                            if matchesAt(base: base, pos: pos, needle: normalizedNeedle, caseInsensitiveASCII: caseInsensitiveASCII) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                i += 64
+            }
+
+            let vecLimit = lastStart - 15
             while i <= vecLimit {
-                let chunk = SIMD16<UInt8>(
-                    base[i], base[i + 1], base[i + 2], base[i + 3],
-                    base[i + 4], base[i + 5], base[i + 6], base[i + 7],
-                    base[i + 8], base[i + 9], base[i + 10], base[i + 11],
-                    base[i + 12], base[i + 13], base[i + 14], base[i + 15]
-                )
+                let chunk = rawBase.loadUnaligned(fromByteOffset: i, as: SIMD16<UInt8>.self)
                 let mask = hasCasePair ? ((chunk .== vecLow) .| (chunk .== vecHigh)) : (chunk .== vecLow)
                 if any(mask) {
                     for lane in 0..<16 where mask[lane] {

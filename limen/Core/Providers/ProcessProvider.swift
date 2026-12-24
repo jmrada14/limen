@@ -376,20 +376,126 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
 
         let count = Int(bytesNeeded) / MemoryLayout<Int32>.size
         let uptimeNow = ProcessInfo.processInfo.systemUptime
+        let nowDate = Date()
+
+        // Snapshot caches once under lock to avoid ~2,000 lock/unlock calls per scan.
+        lock.lock()
+        let prevMeta = staticMetaCache
+        let prevCpu = cpuSampleCache
+        var localUsers = userCache
+        lock.unlock()
+
+        var nextMeta: [ProcCacheKey: StaticProcMeta] = [:]
+        var nextCpu: [ProcCacheKey: CpuSample] = [:]
         var processes: [Process] = []
-        var activeKeys: Set<ProcCacheKey> = []
+        nextMeta.reserveCapacity(count)
+        nextCpu.reserveCapacity(count)
         processes.reserveCapacity(count)
-        activeKeys.reserveCapacity(count)
+
+        let taskAllSize = Int32(MemoryLayout<proc_taskallinfo>.size)
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let invTotalMemory = totalMemory > 0 ? (100.0 / Double(totalMemory)) : 0
 
         for i in 0..<count {
             let pid = pids[i]
-            if pid > 0, let (process, key) = try? fetchProcessWithKey(pid: pid, uptimeNow: uptimeNow) {
-                processes.append(process)
-                activeKeys.insert(key)
+            guard pid > 0 else { continue }
+
+            // Single PROC_PIDTASKALLINFO syscall returns both proc_bsdinfo and proc_taskinfo.
+            var allInfo = proc_taskallinfo()
+            let gotAll = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &allInfo, taskAllSize) == taskAllSize
+            let bsdInfo: proc_bsdinfo
+            let hasTask: Bool
+            if gotAll {
+                bsdInfo = allInfo.pbsd
+                hasTask = true
+            } else {
+                var fallbackBsd = proc_bsdinfo()
+                guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &fallbackBsd, bsdSize) == bsdSize else {
+                    continue
+                }
+                bsdInfo = fallbackBsd
+                hasTask = false
             }
+
+            let key = ProcCacheKey(pid: pid, startToken: UInt64(bsdInfo.pbi_start_tvsec))
+            let meta: StaticProcMeta
+            if let cached = prevMeta[key] {
+                meta = cached
+            } else {
+                meta = StaticProcMeta(
+                    name: getProcessName(pid: pid, bsdInfo: bsdInfo),
+                    path: getProcessPath(pid: pid),
+                    command: getProcessCommand(pid: pid)
+                )
+            }
+            nextMeta[key] = meta
+
+            let memoryBytes: UInt64
+            let threadCount: Int32
+            let totalCpuNs: UInt64
+            if hasTask {
+                let taskInfo = allInfo.ptinfo
+                memoryBytes = taskInfo.pti_resident_size
+                threadCount = Int32(taskInfo.pti_threadnum)
+                let totalTicks = taskInfo.pti_total_user &+ taskInfo.pti_total_system
+                totalCpuNs = (totalTicks / machTimebaseDenom) * machTimebaseNumer
+                    + ((totalTicks % machTimebaseDenom) * machTimebaseNumer) / machTimebaseDenom
+            } else {
+                memoryBytes = 0
+                threadCount = 0
+                totalCpuNs = 0
+            }
+
+            let startTime = Date(timeIntervalSince1970: TimeInterval(bsdInfo.pbi_start_tvsec))
+            let cpuUsage: Double
+            if let prev = prevCpu[key] {
+                let deltaWall = uptimeNow - prev.uptimeSeconds
+                if deltaWall >= 0.005 && deltaWall <= 30.0 && totalCpuNs >= prev.cpuNanoseconds {
+                    let deltaCpuSec = Double(totalCpuNs - prev.cpuNanoseconds) / 1_000_000_000.0
+                    cpuUsage = max(0, (deltaCpuSec / deltaWall) * 100.0)
+                } else {
+                    let ageSec = max(nowDate.timeIntervalSince(startTime), 0.1)
+                    cpuUsage = max(0, (Double(totalCpuNs) / 1_000_000_000.0 / ageSec) * 100.0)
+                }
+            } else {
+                let ageSec = max(nowDate.timeIntervalSince(startTime), 0.1)
+                cpuUsage = max(0, (Double(totalCpuNs) / 1_000_000_000.0 / ageSec) * 100.0)
+            }
+            nextCpu[key] = CpuSample(cpuNanoseconds: totalCpuNs, uptimeSeconds: uptimeNow)
+
+            let uid = bsdInfo.pbi_uid
+            let username: String
+            if let cachedUser = localUsers[uid] {
+                username = cachedUser
+            } else {
+                let resolved = getUsername(uid: uid)
+                localUsers[uid] = resolved
+                username = resolved
+            }
+
+            processes.append(Process(
+                id: pid,
+                parentId: Int32(bsdInfo.pbi_ppid),
+                name: meta.name,
+                path: meta.path,
+                user: username,
+                userId: uid,
+                groupId: bsdInfo.pbi_gid,
+                status: mapProcessStatus(bsdInfo.pbi_status),
+                cpuUsage: cpuUsage,
+                memoryBytes: memoryBytes,
+                memoryPercent: Double(memoryBytes) * invTotalMemory,
+                threadCount: threadCount,
+                startTime: startTime,
+                command: meta.command
+            ))
         }
 
-        pruneCaches(keeping: activeKeys)
+        lock.lock()
+        staticMetaCache = nextMeta
+        cpuSampleCache = nextCpu
+        lock.unlock()
+
         return processes.sorted { $0.cpuUsage > $1.cpuUsage }
     }
 
@@ -399,10 +505,23 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
     }
 
     private func fetchProcessWithKey(pid: Int32, uptimeNow: TimeInterval) throws -> (process: Process, key: ProcCacheKey)? {
-        var info = proc_bsdinfo()
-        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize else {
-            return nil
+        var allInfo = proc_taskallinfo()
+        let taskAllSize = Int32(MemoryLayout<proc_taskallinfo>.size)
+        let gotAll = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &allInfo, taskAllSize) == taskAllSize
+
+        let info: proc_bsdinfo
+        let hasTask: Bool
+        if gotAll {
+            info = allInfo.pbsd
+            hasTask = true
+        } else {
+            var fallback = proc_bsdinfo()
+            let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &fallback, infoSize) == infoSize else {
+                return nil
+            }
+            info = fallback
+            hasTask = false
         }
 
         let key = ProcCacheKey(pid: pid, startToken: UInt64(info.pbi_start_tvsec))
@@ -419,15 +538,12 @@ public final class ProcessProvider: ProcessProviding, @unchecked Sendable {
             meta = resolved
         }
 
-        var taskInfo = proc_taskinfo()
-        let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
-        let taskResult = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskInfoSize)
-
         let memoryBytes: UInt64
         let threadCount: Int32
         let totalCpuNs: UInt64
 
-        if taskResult == taskInfoSize {
+        if hasTask {
+            let taskInfo = allInfo.ptinfo
             memoryBytes = taskInfo.pti_resident_size
             threadCount = Int32(taskInfo.pti_threadnum)
             let totalTicks = taskInfo.pti_total_user &+ taskInfo.pti_total_system

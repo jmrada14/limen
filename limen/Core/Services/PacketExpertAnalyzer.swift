@@ -157,24 +157,51 @@ public enum PacketExpertAnalyzer {
                      detail: "Captured \(pkt.capturedLength) of \(pkt.wireLength) bytes on wire.")
             }
 
-            // TCP Stateful Analysis
-            if let tcp = pkt.layers.first(where: { $0.protocolId == "tcp" }),
-               let sp = pkt.sourcePort, let dp = pkt.destinationPort {
+            // TCP Stateful Analysis (typed fast path via tcpMeta, with field-scan fallback)
+            if let sp = pkt.sourcePort, let dp = pkt.destinationPort {
+                let tcpValues: (seq: UInt32, ack: UInt32, segLen: UInt32, win: UInt16, isSYN: Bool, isACK: Bool, isFIN: Bool, isRST: Bool)?
+                if let tcpMeta = pkt.tcpMeta {
+                    tcpValues = (
+                        tcpMeta.seq,
+                        tcpMeta.ack,
+                        tcpMeta.payloadLength,
+                        tcpMeta.window,
+                        tcpMeta.isSYN,
+                        tcpMeta.isACK,
+                        tcpMeta.isFIN,
+                        tcpMeta.isRST
+                    )
+                } else if let tcp = pkt.layers.first(where: { $0.protocolId == "tcp" }) {
+                    tcpValues = (
+                        tcp.fields.first(where: { $0.key == "tcp.seq" }).flatMap { UInt32($0.value) } ?? 0,
+                        tcp.fields.first(where: { $0.key == "tcp.ack" }).flatMap { UInt32($0.value) } ?? 0,
+                        tcp.fields.first(where: { $0.key == "tcp.len" }).flatMap { UInt32($0.value) } ?? 0,
+                        tcp.fields.first(where: { $0.key == "tcp.window_size" }).flatMap { UInt16($0.value) } ?? 1,
+                        tcp.fields.first(where: { $0.key == "tcp.flags.syn" })?.value == "1",
+                        tcp.fields.first(where: { $0.key == "tcp.flags.ack" })?.value == "1",
+                        tcp.fields.first(where: { $0.key == "tcp.flags.fin" })?.value == "1",
+                        tcp.fields.first(where: { $0.key == "tcp.flags.rst" })?.value == "1"
+                    )
+                } else {
+                    tcpValues = nil
+                }
+
+                if let tcpValues {
                 let srcEP = "\(pkt.source):\(sp)"
                 let dstEP = "\(pkt.destination):\(dp)"
                 let dirKey = "\(srcEP)->\(dstEP)"
                 let peerKey = "\(dstEP)->\(srcEP)"
                 let flowKey = srcEP <= dstEP ? "\(srcEP)|\(dstEP)" : "\(dstEP)|\(srcEP)"
 
-                let seq = tcp.fields.first(where: { $0.key == "tcp.seq" }).flatMap { UInt32($0.value) } ?? 0
-                let ack = tcp.fields.first(where: { $0.key == "tcp.ack" }).flatMap { UInt32($0.value) } ?? 0
-                let segLen = tcp.fields.first(where: { $0.key == "tcp.len" }).flatMap { UInt32($0.value) } ?? 0
-                let win = tcp.fields.first(where: { $0.key == "tcp.window_size" }).flatMap { UInt16($0.value) } ?? 1
+                let seq = tcpValues.seq
+                let ack = tcpValues.ack
+                let segLen = tcpValues.segLen
+                let win = tcpValues.win
 
-                let isSYN = tcp.fields.first(where: { $0.key == "tcp.flags.syn" })?.value == "1"
-                let isACK = tcp.fields.first(where: { $0.key == "tcp.flags.ack" })?.value == "1"
-                let isFIN = tcp.fields.first(where: { $0.key == "tcp.flags.fin" })?.value == "1"
-                let isRST = tcp.fields.first(where: { $0.key == "tcp.flags.rst" })?.value == "1"
+                let isSYN = tcpValues.isSYN
+                let isACK = tcpValues.isACK
+                let isFIN = tcpValues.isFIN
+                let isRST = tcpValues.isRST
 
                 let advanceLen = segLen &+ (isSYN ? 1 : 0) &+ (isFIN ? 1 : 0)
 
@@ -271,6 +298,7 @@ public enum PacketExpertAnalyzer {
                     ds.maxNextSeq = seq &+ advanceLen
                 }
                 tcpDirs[dirKey] = ds
+                }
             }
 
             // DNS Analysis

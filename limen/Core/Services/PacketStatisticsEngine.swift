@@ -175,7 +175,9 @@ public enum PacketStatisticsEngine {
         }
 
         var convMap: [ConvKey: ConvAccum] = [:]
+        convMap.reserveCapacity(min(packets.count, 1024))
         var epMap: [String: EpAccum] = [:]
+        epMap.reserveCapacity(min(packets.count, 512))
 
         // 3. L7 Summaries
         var dnsQueries = 0; var dnsResponses = 0
@@ -202,8 +204,8 @@ public enum PacketStatisticsEngine {
                 dEp.peers.insert(pkt.source); dEp.protos.insert(pkt.topProtocol)
                 epMap[pkt.destination] = dEp
 
-                let isTCP = pkt.layers.contains(where: { $0.protocolId == "tcp" })
-                let isUDP = pkt.layers.contains(where: { $0.protocolId == "udp" })
+                let isTCP = pkt.tcpMeta != nil || pkt.layers.contains(where: { $0.protocolId == "tcp" })
+                let isUDP = !isTCP && pkt.layers.contains(where: { $0.protocolId == "udp" })
                 if isTCP || isUDP, let sp = pkt.sourcePort, let dp = pkt.destinationPort {
                     let transport = isTCP ? "TCP" : "UDP"
                     let epS = "\(pkt.source):\(sp)"

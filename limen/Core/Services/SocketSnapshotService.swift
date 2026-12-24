@@ -720,26 +720,36 @@ public final class SocketSnapshotService: @unchecked Sendable {
         let pidCount = min(Int(pidBytes) / MemoryLayout<pid_t>.stride, pids.count)
 
         var records: [SocketRecord] = []
-        records.reserveCapacity(64)
+        records.reserveCapacity(128)
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+
+        // Reuse a single FD scratch buffer across all PIDs to avoid ~600 probe syscalls and heap allocations.
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+        var seenHandles: Set<UInt64> = []
+        seenHandles.reserveCapacity(32)
 
         for i in 0..<pidCount {
             let pid = pids[i]
             guard pid > 0 else { continue }
 
-            let neededBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            guard neededBytes >= Int32(fdStride) else { continue }
-
-            let fdCapacity = Int(neededBytes) / fdStride + 16
-            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCapacity)
-            let returnedBytes = fds.withUnsafeMutableBytes { buf in
+            var returnedBytes = fds.withUnsafeMutableBytes { buf in
                 proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(buf.count))
+            }
+            if returnedBytes == Int32(fds.count * fdStride) {
+                let neededBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+                if neededBytes > returnedBytes {
+                    let newCap = Int(neededBytes) / fdStride + 32
+                    fds = [proc_fdinfo](repeating: proc_fdinfo(), count: newCap)
+                    returnedBytes = fds.withUnsafeMutableBytes { buf in
+                        proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.baseAddress, Int32(buf.count))
+                    }
+                }
             }
             guard returnedBytes >= Int32(fdStride) else { continue }
 
-            let fdCount = min(Int(returnedBytes) / fdStride, fdCapacity)
-            var seenHandles: Set<UInt64> = []
+            let fdCount = min(Int(returnedBytes) / fdStride, fds.count)
+            seenHandles.removeAll(keepingCapacity: true)
             var resolvedMeta: (name: String?, uid: UInt32?)?
 
             for f in 0..<fdCount {
@@ -819,14 +829,22 @@ public final class SocketSnapshotService: @unchecked Sendable {
         let hasBsd = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize
         let uid: UInt32? = hasBsd ? bsd.pbi_uid : nil
 
-        // Prefer executable basename from proc_pidpath for full untruncated names.
-        var pathBuf = [CChar](repeating: 0, count: 4096)
-        if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
-            let fullPath = String(cString: pathBuf)
-            let base = URL(fileURLWithPath: fullPath).lastPathComponent
-            if !base.isEmpty {
-                return (base, uid)
+        // Prefer executable basename from proc_pidpath for full untruncated names (zero URL allocation).
+        let baseName: String? = withUnsafeTemporaryAllocation(of: CChar.self, capacity: 4096) { buf in
+            let len = proc_pidpath(pid, buf.baseAddress, UInt32(buf.count))
+            guard len > 0, let base = buf.baseAddress else { return nil }
+            let count = min(Int(len), buf.count - 1)
+            base[count] = 0
+            if let slash = strrchr(base, Int32(UInt8(ascii: "/"))) {
+                let next = slash.advanced(by: 1)
+                if next.pointee != 0 {
+                    return String(cString: next)
+                }
             }
+            return String(cString: base)
+        }
+        if let baseName, !baseName.isEmpty {
+            return (baseName, uid)
         }
 
         var nameBuf = [CChar](repeating: 0, count: Int(MAXCOMLEN) + 1)
@@ -852,10 +870,13 @@ public final class SocketSnapshotService: @unchecked Sendable {
     }
 
     private func formatIPv4(_ addr: in_addr) -> String {
-        var copy = addr
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &copy, &buf, socklen_t(buf.count)) != nil else { return "*" }
-        return String(cString: buf)
+        let raw = addr.s_addr
+        if raw == 0 { return "0.0.0.0" }
+        let b0 = UInt8(truncatingIfNeeded: raw)
+        let b1 = UInt8(truncatingIfNeeded: raw >> 8)
+        let b2 = UInt8(truncatingIfNeeded: raw >> 16)
+        let b3 = UInt8(truncatingIfNeeded: raw >> 24)
+        return "\(b0).\(b1).\(b2).\(b3)"
     }
 
     private func formatIPv6(_ addr: in6_addr) -> String {

@@ -14,8 +14,11 @@ import Glibc
 #endif
 
 public final class PCAPWriter: @unchecked Sendable {
+    private static let writeBufferThreshold = 65_536
+
     private let handle: FileHandle
     private let lock = NSLock()
+    private var buffer: Data
     private var closed = false
     public let linkType: Int32
     public let snaplen: Int32
@@ -29,17 +32,17 @@ public final class PCAPWriter: @unchecked Sendable {
             throw PacketCaptureError.captureFailed("Could not create PCAP file at '\(url.path)'.")
         }
         self.handle = try FileHandle(forWritingTo: url)
+        self.buffer = Data()
+        self.buffer.reserveCapacity(Self.writeBufferThreshold + 2048)
 
-        var header = Data()
-        header.reserveCapacity(24)
-        header.appendLE(UInt32(0xa1b2_c3d4))
-        header.appendLE(UInt16(2))
-        header.appendLE(UInt16(4))
-        header.appendLE(UInt32(0))
-        header.appendLE(UInt32(0))
-        header.appendLE(UInt32(self.snaplen))
-        header.appendLE(UInt32(bitPattern: linkType))
-        try handle.write(contentsOf: header)
+        self.buffer.appendLE(UInt32(0xa1b2_c3d4))
+        self.buffer.appendLE(UInt16(2))
+        self.buffer.appendLE(UInt16(4))
+        self.buffer.appendLE(UInt32(0))
+        self.buffer.appendLE(UInt32(0))
+        self.buffer.appendLE(UInt32(self.snaplen))
+        self.buffer.appendLE(UInt32(bitPattern: linkType))
+        try flushBufferLocked()
     }
 
     public func writePacket(_ packet: RawCapturedPacket) throws {
@@ -55,20 +58,33 @@ public final class PCAPWriter: @unchecked Sendable {
         let sec = UInt32(min(UInt64(UInt32.max), UInt64(interval)))
         let usec = UInt32(max(0, min(999_999, Int((interval - Double(sec)) * 1_000_000.0))))
 
-        var record = Data()
-        record.reserveCapacity(16 + bytes.count)
-        record.appendLE(sec)
-        record.appendLE(usec)
-        record.appendLE(UInt32(bytes.count))
-        record.appendLE(UInt32(max(bytes.count, wireLength)))
-        record.append(bytes)
-        try handle.write(contentsOf: record)
+        let recordSize = 16 + bytes.count
+        if !buffer.isEmpty && buffer.count + recordSize > Self.writeBufferThreshold {
+            try flushBufferLocked()
+        }
+
+        buffer.appendLE(sec)
+        buffer.appendLE(usec)
+        buffer.appendLE(UInt32(bytes.count))
+        buffer.appendLE(UInt32(max(bytes.count, wireLength)))
+        buffer.append(bytes)
+
+        if buffer.count >= Self.writeBufferThreshold {
+            try flushBufferLocked()
+        }
+    }
+
+    private func flushBufferLocked() throws {
+        guard !buffer.isEmpty else { return }
+        try handle.write(contentsOf: buffer)
+        buffer.removeAll(keepingCapacity: true)
     }
 
     public func flush() {
         lock.lock()
         defer { lock.unlock() }
         if !closed {
+            try? flushBufferLocked()
             try? handle.synchronize()
         }
     }
@@ -77,6 +93,7 @@ public final class PCAPWriter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if !closed {
+            try? flushBufferLocked()
             try? handle.synchronize()
             try? handle.close()
             closed = true
@@ -249,40 +266,48 @@ public enum PCAPFileReader {
         let linkType = Int32(bitPattern: networkRaw)
 
         var packets: [RawCapturedPacket] = []
+        packets.reserveCapacity(max(64, (data.count - 24) / 128))
         var offset = 24
         var firstTimestamp: Date?
         var number = 1
 
-        while offset + 16 <= data.count {
-            guard let tsSec = data.readUInt32(at: offset, littleEndian: littleEndian),
-                  let tsSub = data.readUInt32(at: offset + 4, littleEndian: littleEndian),
-                  let inclLenRaw = data.readUInt32(at: offset + 8, littleEndian: littleEndian),
-                  let origLenRaw = data.readUInt32(at: offset + 12, littleEndian: littleEndian) else {
-                break
-            }
-            offset += 16
-            let capLen = Int(inclLenRaw)
-            guard capLen >= 0, offset + capLen <= data.count else {
-                break
-            }
-            let payload = data.subdata(in: offset..<(offset + capLen))
-            offset += capLen
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let total = rawBuf.count
+            while offset + 16 <= total {
+                let rawSec = base.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                let rawSub = base.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self)
+                let rawIncl = base.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self)
+                let rawOrig = base.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self)
 
-            let frac = isNanosecond ? Double(tsSub) / 1_000_000_000.0 : Double(tsSub) / 1_000_000.0
-            let ts = Date(timeIntervalSince1970: Double(tsSec) + frac)
-            if firstTimestamp == nil { firstTimestamp = ts }
-            let rel = ts.timeIntervalSince(firstTimestamp ?? ts)
+                let tsSec = littleEndian ? UInt32(littleEndian: rawSec) : UInt32(bigEndian: rawSec)
+                let tsSub = littleEndian ? UInt32(littleEndian: rawSub) : UInt32(bigEndian: rawSub)
+                let capLen = Int(littleEndian ? UInt32(littleEndian: rawIncl) : UInt32(bigEndian: rawIncl))
+                let origLen = Int(littleEndian ? UInt32(littleEndian: rawOrig) : UInt32(bigEndian: rawOrig))
 
-            packets.append(RawCapturedPacket(
-                number: number,
-                timestamp: ts,
-                relativeSeconds: max(0, rel),
-                linkType: linkType,
-                capturedLength: capLen,
-                wireLength: Int(origLenRaw),
-                bytes: payload
-            ))
-            number += 1
+                offset += 16
+                guard capLen >= 0, offset + capLen <= total else {
+                    break
+                }
+                let payload = Data(bytes: base.advanced(by: offset), count: capLen)
+                offset += capLen
+
+                let frac = isNanosecond ? Double(tsSub) / 1_000_000_000.0 : Double(tsSub) / 1_000_000.0
+                let ts = Date(timeIntervalSince1970: Double(tsSec) + frac)
+                if firstTimestamp == nil { firstTimestamp = ts }
+                let rel = ts.timeIntervalSince(firstTimestamp ?? ts)
+
+                packets.append(RawCapturedPacket(
+                    number: number,
+                    timestamp: ts,
+                    relativeSeconds: max(0, rel),
+                    linkType: linkType,
+                    capturedLength: capLen,
+                    wireLength: origLen,
+                    bytes: payload
+                ))
+                number += 1
+            }
         }
 
         return (linkType, packets)

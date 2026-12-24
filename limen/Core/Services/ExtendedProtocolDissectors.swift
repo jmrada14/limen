@@ -16,6 +16,8 @@ public struct ExtendedDissectionResult {
 
 /// Lightweight zero-copy byte view over an `UnsafeRawBufferPointer`.
 public struct PacketBytes {
+    private static let hexASCII: [UInt8] = Array("0123456789abcdef".utf8)
+
     public let raw: UnsafeRawBufferPointer
     public var count: Int { raw.count }
 
@@ -26,26 +28,20 @@ public struct PacketBytes {
 
     @inline(__always)
     public func readUInt16BE(at offset: Int) -> UInt16? {
-        guard offset >= 0, offset + 2 <= raw.count else { return nil }
-        return (UInt16(raw[offset]) << 8) | UInt16(raw[offset + 1])
+        guard offset >= 0, offset + 2 <= raw.count, let base = raw.baseAddress else { return nil }
+        return UInt16(bigEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
     }
 
     @inline(__always)
     public func readUInt32BE(at offset: Int) -> UInt32? {
-        guard offset >= 0, offset + 4 <= raw.count else { return nil }
-        return (UInt32(raw[offset]) << 24)
-            | (UInt32(raw[offset + 1]) << 16)
-            | (UInt32(raw[offset + 2]) << 8)
-            | UInt32(raw[offset + 3])
+        guard offset >= 0, offset + 4 <= raw.count, let base = raw.baseAddress else { return nil }
+        return UInt32(bigEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
     }
 
     @inline(__always)
     public func readUInt32LE(at offset: Int) -> UInt32? {
-        guard offset >= 0, offset + 4 <= raw.count else { return nil }
-        return UInt32(raw[offset])
-            | (UInt32(raw[offset + 1]) << 8)
-            | (UInt32(raw[offset + 2]) << 16)
-            | (UInt32(raw[offset + 3]) << 24)
+        guard offset >= 0, offset + 4 <= raw.count, let base = raw.baseAddress else { return nil }
+        return UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
     }
 
     public func sliceBytes(_ range: Range<Int>) -> [UInt8] {
@@ -56,48 +52,90 @@ public struct PacketBytes {
     }
 
     public func asciiString(_ range: Range<Int>, stopAtNull: Bool = false) -> String {
-        guard range.lowerBound >= 0, range.upperBound <= raw.count, range.lowerBound < range.upperBound else {
+        guard range.lowerBound >= 0, range.upperBound <= raw.count, range.lowerBound < range.upperBound,
+              let base = raw.baseAddress else {
             return ""
         }
-        var buf: [UInt8] = []
-        buf.reserveCapacity(range.count)
-        for i in range {
-            let b = raw[i]
-            if stopAtNull && b == 0 { break }
-            buf.append(b)
+        let ptr = base.assumingMemoryBound(to: UInt8.self).advanced(by: range.lowerBound)
+        var length = range.count
+        if stopAtNull {
+            var n = 0
+            while n < length && ptr[n] != 0 {
+                n += 1
+            }
+            length = n
         }
-        return String(decoding: buf, as: UTF8.self)
+        guard length > 0 else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: ptr, count: length), as: UTF8.self)
     }
 
     public func hexString(_ range: Range<Int>) -> String {
-        guard range.lowerBound >= 0, range.upperBound <= raw.count, range.lowerBound < range.upperBound else {
+        guard range.lowerBound >= 0, range.upperBound <= raw.count, range.lowerBound < range.upperBound,
+              let base = raw.baseAddress else {
             return ""
         }
-        var out = ""
-        out.reserveCapacity(range.count * 2)
-        for i in range {
-            let b = raw[i]
-            let h = String(b, radix: 16)
-            if h.count == 1 { out.append("0") }
-            out.append(h)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let len = range.count
+        return String(unsafeUninitializedCapacity: len * 2) { dst in
+            let lut = Self.hexASCII
+            var out = 0
+            for i in range {
+                let b = Int(ptr[i])
+                dst[out] = lut[b >> 4]
+                dst[out + 1] = lut[b & 0x0F]
+                out += 2
+            }
+            return out
         }
-        return out
     }
 
     public func ipv4String(at offset: Int) -> String {
-        guard offset >= 0, offset + 4 <= raw.count else { return "0.0.0.0" }
-        return "\(raw[offset]).\(raw[offset + 1]).\(raw[offset + 2]).\(raw[offset + 3])"
+        guard offset >= 0, offset + 4 <= raw.count, let base = raw.baseAddress else { return "0.0.0.0" }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        return String(unsafeUninitializedCapacity: 15) { dst in
+            var pos = 0
+            for octetIdx in 0..<4 {
+                if octetIdx > 0 {
+                    dst[pos] = 0x2E // '.'
+                    pos += 1
+                }
+                let v = ptr[offset + octetIdx]
+                if v >= 100 {
+                    dst[pos] = 0x30 &+ (v / 100)
+                    dst[pos + 1] = 0x30 &+ ((v / 10) % 10)
+                    dst[pos + 2] = 0x30 &+ (v % 10)
+                    pos += 3
+                } else if v >= 10 {
+                    dst[pos] = 0x30 &+ (v / 10)
+                    dst[pos + 1] = 0x30 &+ (v % 10)
+                    pos += 2
+                } else {
+                    dst[pos] = 0x30 &+ v
+                    pos += 1
+                }
+            }
+            return pos
+        }
     }
 
     public func macString(at offset: Int) -> String {
-        guard offset >= 0, offset + 6 <= raw.count else { return "00:00:00:00:00:00" }
-        var parts: [String] = []
-        parts.reserveCapacity(6)
-        for i in offset..<(offset + 6) {
-            let h = String(raw[i], radix: 16)
-            parts.append(h.count == 1 ? "0\(h)" : h)
+        guard offset >= 0, offset + 6 <= raw.count, let base = raw.baseAddress else { return "00:00:00:00:00:00" }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        return String(unsafeUninitializedCapacity: 17) { dst in
+            let lut = Self.hexASCII
+            var pos = 0
+            for i in 0..<6 {
+                if i > 0 {
+                    dst[pos] = 0x3A // ':'
+                    pos += 1
+                }
+                let b = Int(ptr[offset + i])
+                dst[pos] = lut[b >> 4]
+                dst[pos + 1] = lut[b & 0x0F]
+                pos += 2
+            }
+            return pos
         }
-        return parts.joined(separator: ":")
     }
 }
 

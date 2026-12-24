@@ -155,6 +155,35 @@ public struct ProtocolLayer: Hashable, Sendable, Codable {
     }
 }
 
+/// Compact typed TCP header metadata for zero-allocation analysis hot paths.
+public struct TCPPacketMeta: Hashable, Sendable, Codable {
+    public let seq: UInt32
+    public let ack: UInt32
+    public let flags: UInt8
+    public let window: UInt16
+    public let payloadLength: UInt32
+
+    nonisolated public init(
+        seq: UInt32,
+        ack: UInt32,
+        flags: UInt8,
+        window: UInt16,
+        payloadLength: UInt32
+    ) {
+        self.seq = seq
+        self.ack = ack
+        self.flags = flags
+        self.window = window
+        self.payloadLength = payloadLength
+    }
+
+    public var isFIN: Bool { (flags & 0x01) != 0 }
+    public var isSYN: Bool { (flags & 0x02) != 0 }
+    public var isRST: Bool { (flags & 0x04) != 0 }
+    public var isPSH: Bool { (flags & 0x08) != 0 }
+    public var isACK: Bool { (flags & 0x10) != 0 }
+}
+
 /// Fully dissected packet with L2-L7 layers, summary metadata, and optional PID attribution.
 public struct DissectedPacket: Identifiable, Sendable, Codable {
     public let id: Int
@@ -173,6 +202,7 @@ public struct DissectedPacket: Identifiable, Sendable, Codable {
     public let processName: String?
     public let layers: [ProtocolLayer]
     public let rawBytes: Data
+    public let tcpMeta: TCPPacketMeta?
 
     public init(
         number: Int,
@@ -189,7 +219,8 @@ public struct DissectedPacket: Identifiable, Sendable, Codable {
         pid: Int32? = nil,
         processName: String? = nil,
         layers: [ProtocolLayer],
-        rawBytes: Data
+        rawBytes: Data,
+        tcpMeta: TCPPacketMeta? = nil
     ) {
         self.id = number
         self.number = number
@@ -207,6 +238,7 @@ public struct DissectedPacket: Identifiable, Sendable, Codable {
         self.processName = processName
         self.layers = layers
         self.rawBytes = rawBytes
+        self.tcpMeta = tcpMeta
     }
 }
 

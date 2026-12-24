@@ -14,54 +14,93 @@ import Glibc
 #endif
 
 public enum HexDumpFormatter {
+    private static let hexLUT: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// Formats bytes into Wireshark's classic 16-byte-per-line hex + ASCII layout.
     public static func format(_ data: Data, maxBytes: Int? = nil) -> String {
         let total = maxBytes.map { min(data.count, max(0, $0)) } ?? data.count
         guard total > 0 else { return "" }
 
-        var lines: [String] = []
-        lines.reserveCapacity((total + 15) / 16)
+        let lineCount = (total + 15) / 16
+        let trailer = (maxBytes != nil && data.count > maxBytes!)
+            ? "\n... (\(data.count - maxBytes!) more bytes truncated)"
+            : ""
 
-        var offset = 0
-        while offset < total {
-            let lineEnd = min(total, offset + 16)
-            var hexPart = ""
-            hexPart.reserveCapacity(49)
-            var asciiPart = ""
-            asciiPart.reserveCapacity(16)
+        let estimatedBytes = lineCount * 78 + trailer.utf8.count
+        var out: [UInt8] = []
+        out.reserveCapacity(estimatedBytes)
+        let lut = hexLUT
 
-            for i in 0..<16 {
-                if i == 8 { hexPart.append(" ") }
-                if offset + i < lineEnd {
-                    let b = data[data.startIndex + offset + i]
-                    let hex = String(b, radix: 16)
-                    if hex.count == 1 { hexPart.append("0") }
-                    hexPart.append(hex)
-                    hexPart.append(" ")
-                    if b >= 0x20 && b <= 0x7E {
-                        asciiPart.append(Character(UnicodeScalar(b)))
-                    } else {
-                        asciiPart.append(".")
-                    }
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var offset = 0
+            while offset < total {
+                if offset > 0 { out.append(0x0A) } // '\n'
+                let lineEnd = min(total, offset + 16)
+
+                // 4+ hex digit offset
+                if offset <= 0xFFFF {
+                    out.append(lut[(offset >> 12) & 0xF])
+                    out.append(lut[(offset >> 8) & 0xF])
+                    out.append(lut[(offset >> 4) & 0xF])
+                    out.append(lut[offset & 0xF])
                 } else {
-                    hexPart.append("   ")
+                    let offHex = String(offset, radix: 16)
+                    out.append(contentsOf: offHex.utf8)
                 }
+                out.append(0x20); out.append(0x20) // "  "
+
+                for i in 0..<16 {
+                    if i == 8 { out.append(0x20) }
+                    if offset + i < lineEnd {
+                        let b = Int(base[offset + i])
+                        out.append(lut[b >> 4])
+                        out.append(lut[b & 0xF])
+                        out.append(0x20)
+                    } else {
+                        out.append(0x20); out.append(0x20); out.append(0x20)
+                    }
+                }
+
+                out.append(0x20); out.append(0x20) // "  "
+
+                for i in 0..<16 {
+                    if offset + i < lineEnd {
+                        let b = base[offset + i]
+                        out.append((b >= 0x20 && b <= 0x7E) ? b : 0x2E) // '.'
+                    }
+                }
+                offset += 16
             }
-
-            let offStr = String(offset, radix: 16)
-            let paddedOff = String(repeating: "0", count: max(0, 4 - offStr.count)) + offStr
-            lines.append("\(paddedOff)  \(hexPart)  \(asciiPart)")
-            offset += 16
         }
 
-        if let maxBytes, data.count > maxBytes {
-            lines.append("... (\(data.count - maxBytes) more bytes truncated)")
+        if !trailer.isEmpty {
+            out.append(contentsOf: trailer.utf8)
         }
-        return lines.joined(separator: "\n")
+        return String(decoding: out, as: UTF8.self)
     }
 }
 
 public enum PacketDissector {
+    private static let hexLUT: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static let tcpFlagsNameTable: [String] = (0..<256).map { byte in
+        var names: [String] = []
+        if (byte & 0x01) != 0 { names.append("FIN") }
+        if (byte & 0x02) != 0 { names.append("SYN") }
+        if (byte & 0x04) != 0 { names.append("RST") }
+        if (byte & 0x08) != 0 { names.append("PSH") }
+        if (byte & 0x10) != 0 { names.append("ACK") }
+        if (byte & 0x20) != 0 { names.append("URG") }
+        if (byte & 0x40) != 0 { names.append("ECE") }
+        if (byte & 0x80) != 0 { names.append("CWR") }
+        return names.isEmpty ? "NONE" : names.joined(separator: ", ")
+    }
+
+    private static let tcpFlagsFieldTable: [String] = (0..<256).map { byte in
+        "[\(tcpFlagsNameTable[byte])] (\(hexU8(UInt8(byte))))"
+    }
+
     private static let sensitiveHTTPHeaders: Set<String> = [
         "authorization",
         "proxy-authorization",
@@ -85,12 +124,15 @@ public enum PacketDissector {
         var destination = "-"
         var srcPort: UInt16?
         var dstPort: UInt16?
+        var tcpMeta: TCPPacketMeta?
         var effectivePid = raw.pid
         var effectiveProcName = raw.processName
         var effectiveLinkType = raw.linkType
         var topProtocol = DataLinkType(rawValue: raw.linkType).displayName
         var info = "\(raw.capturedLength) bytes"
         var l2Offset = 0
+
+        var pktapLayer: ProtocolLayer?
 
         // Optional macOS XNU DLT_PKTAP (149 / 258) encapsulation carrying kernel PID & comm.
         if (raw.linkType == DataLinkType.pktap.rawValue || raw.linkType == DataLinkType.pktapAlt.rawValue),
@@ -127,37 +169,40 @@ public enum PacketDissector {
                     if isRexmit {
                         pktapFields.append(ProtocolField(key: "pktap.rexmit", label: "Kernel Retransmission", value: "1", span: ByteSpan(offset: 36, length: 4)))
                     }
-                    layers.append(ProtocolLayer(
+                    pktapLayer = ProtocolLayer(
                         protocolId: "pktap",
                         title: "PKTAP (Darwin), If: \(ifname), Dir: \(dir)\(comm.isEmpty ? "" : ", Proc: \(comm)")",
                         span: ByteSpan(offset: 0, length: pthLen),
                         fields: pktapFields
-                    ))
+                    )
                     topProtocol = DataLinkType(rawValue: innerDLT).displayName
                 }
             }
         }
 
-        // Layer 1: Frame metadata (inserted at index 0 for canonical Wireshark tree order).
-        var frameFields: [ProtocolField] = [
-            ProtocolField(key: "frame.number", label: "Frame Number", value: "\(raw.number)"),
-            ProtocolField(key: "frame.time_relative", label: "Time Relative", value: String(format: "%.6f s", raw.relativeSeconds)),
-            ProtocolField(key: "frame.len", label: "Frame Length", value: "\(raw.wireLength) bytes on wire"),
-            ProtocolField(key: "frame.cap_len", label: "Capture Length", value: "\(raw.capturedLength) bytes captured"),
-            ProtocolField(key: "frame.dlt", label: "Link Type", value: DataLinkType(rawValue: raw.linkType).displayName),
-        ]
+        // Layer 1: Frame metadata (appended first for canonical Wireshark tree order).
+        var frameFields: [ProtocolField] = []
+        frameFields.reserveCapacity(7)
+        frameFields.append(ProtocolField(key: "frame.number", label: "Frame Number", value: "\(raw.number)"))
+        frameFields.append(ProtocolField(key: "frame.time_relative", label: "Time Relative", value: formatRelativeSeconds(raw.relativeSeconds, suffix: " s")))
+        frameFields.append(ProtocolField(key: "frame.len", label: "Frame Length", value: "\(raw.wireLength) bytes on wire"))
+        frameFields.append(ProtocolField(key: "frame.cap_len", label: "Capture Length", value: "\(raw.capturedLength) bytes captured"))
+        frameFields.append(ProtocolField(key: "frame.dlt", label: "Link Type", value: DataLinkType(rawValue: raw.linkType).displayName))
         if let pid = effectivePid {
             frameFields.append(ProtocolField(key: "proc.pid", label: "Process PID", value: "\(pid)"))
         }
         if let procName = effectiveProcName {
             frameFields.append(ProtocolField(key: "proc.name", label: "Process Name", value: procName))
         }
-        layers.insert(ProtocolLayer(
+        layers.append(ProtocolLayer(
             protocolId: "frame",
             title: "Frame \(raw.number): \(raw.wireLength) bytes on wire, \(raw.capturedLength) bytes captured",
             span: ByteSpan(offset: 0, length: bytes.count),
             fields: frameFields
-        ), at: 0)
+        ))
+        if let pktapLayer {
+            layers.append(pktapLayer)
+        }
 
         // Layer 2: Data Link
         var l3Offset = l2Offset
@@ -376,8 +421,8 @@ public enum PacketDissector {
                         span: ByteSpan(offset: l3Offset, length: 40),
                         fields: [
                             ProtocolField(key: "ipv6.version", label: "Version", value: "6", span: ByteSpan(offset: l3Offset, length: 1)),
-                            ProtocolField(key: "ipv6.tclass", label: "Traffic Class", value: String(format: "0x%02x", trafficClass), span: ByteSpan(offset: l3Offset, length: 2)),
-                            ProtocolField(key: "ipv6.flow", label: "Flow Label", value: String(format: "0x%05x", flowLabel), span: ByteSpan(offset: l3Offset + 1, length: 3)),
+                            ProtocolField(key: "ipv6.tclass", label: "Traffic Class", value: hexU8(UInt8(truncatingIfNeeded: trafficClass)), span: ByteSpan(offset: l3Offset, length: 2)),
+                            ProtocolField(key: "ipv6.flow", label: "Flow Label", value: hexU20(flowLabel), span: ByteSpan(offset: l3Offset + 1, length: 3)),
                             ProtocolField(key: "ipv6.plen", label: "Payload Length", value: "\(payloadLen)", span: ByteSpan(offset: l3Offset + 4, length: 2)),
                             ProtocolField(key: "ipv6.nxt", label: "Next Header", value: "\(ipProtocolName(nextHeader)) (\(nextHeader))", span: ByteSpan(offset: l3Offset + 6, length: 1)),
                             ProtocolField(key: "ipv6.hlim", label: "Hop Limit", value: "\(hopLimit)", span: ByteSpan(offset: l3Offset + 7, length: 1)),
@@ -400,6 +445,7 @@ public enum PacketDissector {
                     layers.append(tcp.layer)
                     srcPort = tcp.srcPort
                     dstPort = tcp.dstPort
+                    tcpMeta = tcp.meta
                     topProtocol = "TCP"
                     info = tcp.summary
                     let appOffset = tcp.payloadOffset
@@ -500,7 +546,8 @@ public enum PacketDissector {
             pid: effectivePid,
             processName: effectiveProcName,
             layers: layers,
-            rawBytes: raw.bytes
+            rawBytes: raw.bytes,
+            tcpMeta: tcpMeta
         )
     }
 
@@ -552,7 +599,7 @@ public enum PacketDissector {
 
     // MARK: - TCP
 
-    private static func dissectTCP(_ bytes: PacketBytes, offset: Int, end: Int) -> (layer: ProtocolLayer, srcPort: UInt16, dstPort: UInt16, payloadOffset: Int, summary: String)? {
+    private static func dissectTCP(_ bytes: PacketBytes, offset: Int, end: Int) -> (layer: ProtocolLayer, srcPort: UInt16, dstPort: UInt16, payloadOffset: Int, summary: String, meta: TCPPacketMeta)? {
         guard offset + 20 <= end else { return nil }
         let srcPort = bytes.readUInt16BE(at: offset) ?? 0
         let dstPort = bytes.readUInt16BE(at: offset + 2) ?? 0
@@ -567,20 +614,9 @@ public enum PacketDissector {
         let isRST = (flagsByte & 0x04) != 0
         let isPSH = (flagsByte & 0x08) != 0
         let isACK = (flagsByte & 0x10) != 0
-        let isURG = (flagsByte & 0x20) != 0
-        let isECE = (flagsByte & 0x40) != 0
-        let isCWR = (flagsByte & 0x80) != 0
 
-        var flagNames: [String] = []
-        if isFIN { flagNames.append("FIN") }
-        if isSYN { flagNames.append("SYN") }
-        if isRST { flagNames.append("RST") }
-        if isPSH { flagNames.append("PSH") }
-        if isACK { flagNames.append("ACK") }
-        if isURG { flagNames.append("URG") }
-        if isECE { flagNames.append("ECE") }
-        if isCWR { flagNames.append("CWR") }
-        let flagsStr = flagNames.isEmpty ? "NONE" : flagNames.joined(separator: ", ")
+        let flagsStr = tcpFlagsNameTable[Int(flagsByte)]
+        let flagsFieldVal = tcpFlagsFieldTable[Int(flagsByte)]
 
         let window = bytes.readUInt16BE(at: offset + 14) ?? 0
         let checksum = bytes.readUInt16BE(at: offset + 16) ?? 0
@@ -593,7 +629,7 @@ public enum PacketDissector {
             ProtocolField(key: "tcp.seq", label: "Sequence Number", value: "\(seq)", span: ByteSpan(offset: offset + 4, length: 4)),
             ProtocolField(key: "tcp.ack", label: "Acknowledgment Number", value: "\(ack)", span: ByteSpan(offset: offset + 8, length: 4)),
             ProtocolField(key: "tcp.hdr_len", label: "Header Length", value: "\(hdrLen) bytes", span: ByteSpan(offset: offset + 12, length: 1)),
-            ProtocolField(key: "tcp.flags", label: "Flags", value: "[\(flagsStr)] (0x\(String(format: "%02x", flagsByte)))", span: ByteSpan(offset: offset + 13, length: 1)),
+            ProtocolField(key: "tcp.flags", label: "Flags", value: flagsFieldVal, span: ByteSpan(offset: offset + 13, length: 1)),
             ProtocolField(key: "tcp.flags.syn", label: "Flag SYN", value: isSYN ? "1" : "0", span: ByteSpan(offset: offset + 13, length: 1)),
             ProtocolField(key: "tcp.flags.ack", label: "Flag ACK", value: isACK ? "1" : "0", span: ByteSpan(offset: offset + 13, length: 1)),
             ProtocolField(key: "tcp.flags.fin", label: "Flag FIN", value: isFIN ? "1" : "0", span: ByteSpan(offset: offset + 13, length: 1)),
@@ -623,7 +659,14 @@ public enum PacketDissector {
             span: ByteSpan(offset: offset, length: hdrLen),
             fields: fields
         )
-        return (layer, srcPort, dstPort, payloadOffset, summary)
+        let meta = TCPPacketMeta(
+            seq: seq,
+            ack: ack,
+            flags: flagsByte,
+            window: window,
+            payloadLength: UInt32(payloadLen)
+        )
+        return (layer, srcPort, dstPort, payloadOffset, summary, meta)
     }
 
     private static func parseTCPOptions(_ bytes: PacketBytes, start: Int, end: Int) -> [String] {
@@ -1014,25 +1057,66 @@ public enum PacketDissector {
     // MARK: - HTTP/1.x (with sensitive header redaction)
 
     private static func dissectHTTP(_ bytes: PacketBytes, offset: Int, end: Int) -> (layer: ProtocolLayer, summary: String, isWebSocketUpgrade: Bool)? {
-        let text = bytes.asciiString(offset..<end)
-        let prefixes = ["GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ", "HTTP/1."]
-        guard prefixes.contains(where: { text.hasPrefix($0) }) else { return nil }
+        let len = end - offset
+        guard len >= 4, let base = bytes.raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
 
-        let headerBlock = text.components(separatedBy: "\r\n\r\n").first ?? text
-        let rawLines = headerBlock.components(separatedBy: "\r\n")
-        guard let firstLine = rawLines.first, !firstLine.isEmpty else { return nil }
+        // Fast first-byte pre-check to reject non-HTTP payloads without allocating any String.
+        let b0 = base[offset]
+        let isCandidate: Bool
+        switch b0 {
+        case 0x47: // 'G' -> "GET "
+            isCandidate = base[offset + 1] == 0x45 && base[offset + 2] == 0x54 && base[offset + 3] == 0x20
+        case 0x50: // 'P' -> "POST ", "PUT ", "PATCH "
+            isCandidate = (base[offset + 1] == 0x55 && base[offset + 2] == 0x54 && base[offset + 3] == 0x20)
+                || (len >= 5 && base[offset + 1] == 0x4F && base[offset + 2] == 0x53 && base[offset + 3] == 0x54 && base[offset + 4] == 0x20)
+                || (len >= 6 && base[offset + 1] == 0x41 && base[offset + 2] == 0x54 && base[offset + 3] == 0x43 && base[offset + 4] == 0x48 && base[offset + 5] == 0x20)
+        case 0x48: // 'H' -> "HTTP/1.", "HEAD "
+            isCandidate = (len >= 5 && base[offset + 1] == 0x45 && base[offset + 2] == 0x41 && base[offset + 3] == 0x44 && base[offset + 4] == 0x20)
+                || (len >= 7 && base[offset + 1] == 0x54 && base[offset + 2] == 0x54 && base[offset + 3] == 0x50 && base[offset + 4] == 0x2F && base[offset + 5] == 0x31 && base[offset + 6] == 0x2E)
+        case 0x44: // 'D' -> "DELETE "
+            isCandidate = len >= 7 && base[offset + 1] == 0x45 && base[offset + 2] == 0x4C && base[offset + 3] == 0x45 && base[offset + 4] == 0x54 && base[offset + 5] == 0x45 && base[offset + 6] == 0x20
+        case 0x4F: // 'O' -> "OPTIONS "
+            isCandidate = len >= 8 && base[offset + 1] == 0x50 && base[offset + 2] == 0x54 && base[offset + 3] == 0x49 && base[offset + 4] == 0x4F && base[offset + 5] == 0x4E && base[offset + 6] == 0x53 && base[offset + 7] == 0x20
+        case 0x43: // 'C' -> "CONNECT "
+            isCandidate = len >= 8 && base[offset + 1] == 0x4F && base[offset + 2] == 0x4E && base[offset + 3] == 0x4E && base[offset + 4] == 0x45 && base[offset + 5] == 0x43 && base[offset + 6] == 0x54 && base[offset + 7] == 0x20
+        default:
+            isCandidate = false
+        }
+        guard isCandidate else { return nil }
 
-        let isResponse = firstLine.hasPrefix("HTTP/1.")
-        var fields: [ProtocolField] = [
-            ProtocolField(
-                key: isResponse ? "http.response.line" : "http.request.line",
-                label: isResponse ? "Status Line" : "Request Line",
-                value: firstLine
-            ),
-        ]
+        // Scan raw UTF-8 bytes directly for \r\n lines (zero NSString/Foundation overhead).
+        var headerEnd = end
+        var i = offset
+        while i + 3 < end {
+            if base[i] == 0x0D && base[i + 1] == 0x0A && base[i + 2] == 0x0D && base[i + 3] == 0x0A {
+                headerEnd = i
+                break
+            }
+            i += 1
+        }
+
+        var lineEnd = offset
+        while lineEnd < headerEnd {
+            if base[lineEnd] == 0x0D && lineEnd + 1 < headerEnd && base[lineEnd + 1] == 0x0A {
+                break
+            }
+            lineEnd += 1
+        }
+        guard lineEnd > offset else { return nil }
+
+        let firstLine = String(decoding: UnsafeBufferPointer(start: base.advanced(by: offset), count: lineEnd - offset), as: UTF8.self)
+        let isResponse = b0 == 0x48 && len >= 7 && base[offset + 1] == 0x54 // "HTTP/1."
+
+        var fields: [ProtocolField] = []
+        fields.reserveCapacity(12)
+        fields.append(ProtocolField(
+            key: isResponse ? "http.response.line" : "http.request.line",
+            label: isResponse ? "Status Line" : "Request Line",
+            value: firstLine
+        ))
 
         var isWSUpgrade = false
-        let lineParts = firstLine.split(separator: " ")
+        let lineParts = firstLine.split(separator: " ", maxSplits: 2)
         if isResponse {
             if lineParts.count >= 2 {
                 let code = String(lineParts[1])
@@ -1050,26 +1134,57 @@ public enum PacketDissector {
 
         var host: String?
         var sawUpgradeWS = false
-        for line in rawLines.dropFirst().prefix(30) {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
-            let rawVal = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            let lowerName = name.lowercased()
-            let safeVal = sensitiveHTTPHeaders.contains(lowerName) ? "<redacted>" : rawVal
-            if lowerName == "host" { host = rawVal }
-            if lowerName == "upgrade" && rawVal.lowercased().contains("websocket") { sawUpgradeWS = true }
-            fields.append(ProtocolField(
-                key: "http.header.\(lowerName)",
-                label: name,
-                value: safeVal
-            ))
+        var cursor = (lineEnd + 2 <= headerEnd) ? (lineEnd + 2) : headerEnd
+        var headerCount = 0
+
+        while cursor < headerEnd && headerCount < 30 {
+            var nextEnd = cursor
+            while nextEnd < headerEnd {
+                if base[nextEnd] == 0x0D && nextEnd + 1 < headerEnd && base[nextEnd + 1] == 0x0A {
+                    break
+                }
+                nextEnd += 1
+            }
+
+            // Find ':' in [cursor..<nextEnd]
+            var colonIdx = cursor
+            while colonIdx < nextEnd && base[colonIdx] != 0x3A {
+                colonIdx += 1
+            }
+
+            if colonIdx < nextEnd {
+                var nStart = cursor
+                var nEnd = colonIdx
+                while nStart < nEnd && (base[nStart] == 0x20 || base[nStart] == 0x09) { nStart += 1 }
+                while nEnd > nStart && (base[nEnd - 1] == 0x20 || base[nEnd - 1] == 0x09) { nEnd -= 1 }
+
+                var vStart = colonIdx + 1
+                var vEnd = nextEnd
+                while vStart < vEnd && (base[vStart] == 0x20 || base[vStart] == 0x09) { vStart += 1 }
+                while vEnd > vStart && (base[vEnd - 1] == 0x20 || base[vEnd - 1] == 0x09) { vEnd -= 1 }
+
+                let name = String(decoding: UnsafeBufferPointer(start: base.advanced(by: nStart), count: nEnd - nStart), as: UTF8.self)
+                let lowerName = asciiLowercased(base: base, start: nStart, count: nEnd - nStart)
+                let rawVal = String(decoding: UnsafeBufferPointer(start: base.advanced(by: vStart), count: vEnd - vStart), as: UTF8.self)
+                let safeVal = sensitiveHTTPHeaders.contains(lowerName) ? "<redacted>" : rawVal
+                if lowerName == "host" { host = rawVal }
+                if lowerName == "upgrade" && rawVal.lowercased().contains("websocket") { sawUpgradeWS = true }
+                fields.append(ProtocolField(
+                    key: "http.header.\(lowerName)",
+                    label: name,
+                    value: safeVal
+                ))
+                headerCount += 1
+            }
+
+            cursor = (nextEnd + 2 <= headerEnd) ? (nextEnd + 2) : headerEnd
         }
 
         let summary = host.map { "\(firstLine) (Host: \($0))" } ?? firstLine
         let layer = ProtocolLayer(
             protocolId: "http",
             title: "Hypertext Transfer Protocol (\(isResponse ? "Response" : "Request"))",
-            span: ByteSpan(offset: offset, length: min(end - offset, headerBlock.utf8.count)),
+            span: ByteSpan(offset: offset, length: min(end - offset, headerEnd - offset)),
             fields: fields
         )
         return (layer, summary, isWSUpgrade && sawUpgradeWS)
@@ -1077,9 +1192,74 @@ public enum PacketDissector {
 
     // MARK: - Formatting & Lookup Tables
 
+    @inline(__always)
+    private static func asciiLowercased(base: UnsafePointer<UInt8>, start: Int, count: Int) -> String {
+        guard count > 0 else { return "" }
+        return String(unsafeUninitializedCapacity: count) { dst in
+            for i in 0..<count {
+                let b = base[start + i]
+                dst[i] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+            }
+            return count
+        }
+    }
+
+    @inline(__always)
+    private static func formatRelativeSeconds(_ seconds: Double, suffix: String) -> String {
+        let clamped = max(0, seconds)
+        let micros = UInt64((clamped * 1_000_000.0) + 0.5)
+        let whole = micros / 1_000_000
+        let frac = micros % 1_000_000
+        let fracStr = String(unsafeUninitializedCapacity: 6) { dst in
+            var f = frac
+            for idx in stride(from: 5, through: 0, by: -1) {
+                dst[idx] = 0x30 &+ UInt8(f % 10)
+                f /= 10
+            }
+            return 6
+        }
+        return "\(whole).\(fracStr)\(suffix)"
+    }
+
+    @inline(__always)
+    private static func hexU8(_ value: UInt8) -> String {
+        let v = Int(value)
+        let lut = hexLUT
+        return String(unsafeUninitializedCapacity: 4) { dst in
+            dst[0] = 0x30; dst[1] = 0x78 // "0x"
+            dst[2] = lut[(v >> 4) & 0xF]
+            dst[3] = lut[v & 0xF]
+            return 4
+        }
+    }
+
+    @inline(__always)
     private static func hexU16(_ value: UInt16) -> String {
-        let hex = String(value, radix: 16)
-        return "0x" + String(repeating: "0", count: max(0, 4 - hex.count)) + hex
+        let v = Int(value)
+        let lut = hexLUT
+        return String(unsafeUninitializedCapacity: 6) { dst in
+            dst[0] = 0x30; dst[1] = 0x78 // "0x"
+            dst[2] = lut[(v >> 12) & 0xF]
+            dst[3] = lut[(v >> 8) & 0xF]
+            dst[4] = lut[(v >> 4) & 0xF]
+            dst[5] = lut[v & 0xF]
+            return 6
+        }
+    }
+
+    @inline(__always)
+    private static func hexU20(_ value: UInt32) -> String {
+        let v = Int(value & 0x000F_FFFF)
+        let lut = hexLUT
+        return String(unsafeUninitializedCapacity: 7) { dst in
+            dst[0] = 0x30; dst[1] = 0x78 // "0x"
+            dst[2] = lut[(v >> 16) & 0xF]
+            dst[3] = lut[(v >> 12) & 0xF]
+            dst[4] = lut[(v >> 8) & 0xF]
+            dst[5] = lut[(v >> 4) & 0xF]
+            dst[6] = lut[v & 0xF]
+            return 7
+        }
     }
 
     private static func formatIPv6(_ bytes: PacketBytes, at offset: Int) -> String {
