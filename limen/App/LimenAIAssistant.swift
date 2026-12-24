@@ -3,7 +3,7 @@
 //  limen
 //
 //  Native on-device Apple Foundation Models (`FoundationModels`) defensive network security
-//  assistant with live Limen telemetry grounding and streaming responses.
+//  assistant with prewarming, compact live telemetry grounding, and streaming responses.
 //
 
 import Combine
@@ -70,12 +70,21 @@ final class LimenAIAssistant: ObservableObject {
     private var session: LanguageModelSession?
     #endif
 
+    private static let systemInstructions = """
+    You are Limen AI, a concise defensive network security assistant running locally on macOS Apple Silicon.
+    You receive live telemetry snapshots from Limen (listening ports, external connections, anomalies, Wi-Fi, and optional packet captures).
+    Rules:
+    - Be concise, accurate, and actionable. Only reference PIDs, ports, IPs, and findings present in the snapshot.
+    - Distinguish localhost-only ports from LAN-exposed ports and normal macOS services from unusual ones.
+    - Keep replies under 180 words with short bullet points.
+    """
+
     static let quickPrompts: [(title: String, icon: String, prompt: String)] = [
-        ("Audit LAN-exposed ports", "lock.open.display", "Audit my currently exposed LAN listening ports. Which ones are normal macOS services vs. worth investigating or closing?"),
-        ("Analyze active anomalies", "exclamationmark.triangle", "Explain my current defensive posture score and any active anomalies or risks."),
-        ("Review external sockets", "network", "Review my active external established connections and flag anything unusual or worth verifying."),
-        ("Assess Wi-Fi security", "wifi", "Assess my current Wi-Fi link security, signal/SNR quality, and RF channel findings."),
-        ("Summarize packet capture", "waveform.and.magnifyingglass", "Summarize the loaded packet capture, highlighting any Expert Info warnings, retransmissions, RSTs, or ARP conflicts."),
+        ("Audit LAN-exposed ports", "lock.open.display", "Audit my LAN-exposed listening ports. Which are normal macOS services vs. worth investigating?"),
+        ("Analyze active anomalies", "exclamationmark.triangle", "Explain my defensive posture score and any active anomalies or risks."),
+        ("Review external sockets", "network", "Review my active external established connections and flag anything unusual."),
+        ("Assess Wi-Fi security", "wifi", "Assess my Wi-Fi link security, signal/SNR quality, and RF channel findings."),
+        ("Summarize packet capture", "waveform.and.magnifyingglass", "Summarize the loaded packet capture, highlighting any Expert Info warnings or anomalies."),
     ]
 
     init() {
@@ -104,6 +113,15 @@ final class LimenAIAssistant: ObservableObject {
         #endif
     }
 
+    func prewarmIfAvailable() {
+        refreshAvailability()
+        guard availability.isAvailable else { return }
+        #if canImport(FoundationModels)
+        let current = ensureSession()
+        current.prewarm()
+        #endif
+    }
+
     func resetConversation() {
         stopGenerating()
         messages.removeAll()
@@ -118,6 +136,17 @@ final class LimenAIAssistant: ObservableObject {
         generationTask = nil
         isGenerating = false
     }
+
+    #if canImport(FoundationModels)
+    private func ensureSession() -> LanguageModelSession {
+        if let existing = session {
+            return existing
+        }
+        let created = LanguageModelSession(instructions: Self.systemInstructions)
+        session = created
+        return created
+    }
+    #endif
 
     func send(
         question: String,
@@ -139,56 +168,58 @@ final class LimenAIAssistant: ObservableObject {
         messages.append(AssistantMessage(role: .assistant, content: ""))
         isGenerating = true
 
-        // Build a compact, live defensive security context snapshot (kept well within on-device token limits)
         let contextSnapshot = buildCompactSecurityContext(
             desktopStore: desktopStore,
             packetStore: packetStore
         )
 
         #if canImport(FoundationModels)
-        let currentSession: LanguageModelSession
-        if let existing = session {
-            currentSession = existing
-        } else {
-            let instructions = """
-            You are Limen AI, a concise, practical defensive network security analyst running locally on macOS Apple Silicon.
-            You are given live telemetry snapshots from Limen (processes, listening ports, external sockets, anomalies, Wi-Fi, and optional packet captures).
-            Rules:
-            - Be accurate, calm, and actionable. Never fabricate PIDs, ports, IPs, or findings not present in the snapshot.
-            - Prioritize concrete defensive guidance (e.g., localhost vs. LAN exposure, binary code signing trust, safe port closing).
-            - Keep answers well-structured with short bullet points.
-            """
-            let created = LanguageModelSession(instructions: instructions)
-            session = created
-            currentSession = created
-        }
-
         let prompt = """
-        [LIVE LIMEN TELEMETRY]
+        [TELEMETRY]
         \(contextSnapshot)
 
-        [USER QUESTION]
+        [QUESTION]
         \(trimmed)
         """
+
+        let activeSession = ensureSession()
 
         generationTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let stream = currentSession.streamResponse(to: prompt)
-                for try await partial in stream {
-                    if Task.isCancelled { break }
-                    let text = partial.content
-                    if let idx = self.messages.firstIndex(where: { $0.id == assistantId }) {
-                        self.messages[idx].content = text
+                let finalText = try await self.runStreaming(session: activeSession, prompt: prompt, assistantId: assistantId)
+                if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !Task.isCancelled {
+                    // Fallback to non-streaming respond(to:) if stream yielded empty content
+                    let response = try await activeSession.respond(to: prompt)
+                    self.updateMessage(id: assistantId, content: response.content)
+                }
+            } catch let genError as LanguageModelSession.GenerationError {
+                if !Task.isCancelled {
+                    switch genError {
+                    case .exceededContextWindowSize:
+                        // Automatically start a fresh session and retry once with the current snapshot
+                        let fresh = LanguageModelSession(instructions: Self.systemInstructions)
+                        self.session = fresh
+                        do {
+                            let retryText = try await self.runStreaming(session: fresh, prompt: prompt, assistantId: assistantId)
+                            if retryText.isEmpty {
+                                let resp = try await fresh.respond(to: prompt)
+                                self.updateMessage(id: assistantId, content: resp.content)
+                            }
+                        } catch {
+                            self.handleError(error, assistantId: assistantId)
+                        }
+                    case .guardrailViolation:
+                        let msg = "Apple Foundation Models safety guardrails declined this prompt. Try rephrasing as a defensive monitoring question."
+                        self.errorMessage = msg
+                        self.updateMessage(id: assistantId, content: msg)
+                    default:
+                        self.handleError(genError, assistantId: assistantId)
                     }
                 }
             } catch {
                 if !Task.isCancelled {
-                    self.errorMessage = error.localizedDescription
-                    if let idx = self.messages.firstIndex(where: { $0.id == assistantId }),
-                       self.messages[idx].content.isEmpty {
-                        self.messages[idx].content = "Unable to complete response: \(error.localizedDescription)"
-                    }
+                    self.handleError(error, assistantId: assistantId)
                 }
             }
             self.isGenerating = false
@@ -200,42 +231,75 @@ final class LimenAIAssistant: ObservableObject {
         #endif
     }
 
-    // MARK: - Compact Telemetry Context Builder
+    #if canImport(FoundationModels)
+    private func runStreaming(
+        session: LanguageModelSession,
+        prompt: String,
+        assistantId: UUID
+    ) async throws -> String {
+        let stream = session.streamResponse(to: prompt)
+        var latest = ""
+        for try await partial in stream {
+            if Task.isCancelled { break }
+            let text = partial.content
+            if !text.isEmpty {
+                latest = text
+                updateMessage(id: assistantId, content: text)
+            }
+        }
+        return latest
+    }
+    #endif
+
+    private func updateMessage(id: UUID, content: String) {
+        if let idx = messages.firstIndex(where: { $0.id == id }) {
+            messages[idx].content = content
+        }
+    }
+
+    private func handleError(_ error: Error, assistantId: UUID) {
+        errorMessage = error.localizedDescription
+        if let idx = messages.firstIndex(where: { $0.id == assistantId }),
+           messages[idx].content.isEmpty {
+            messages[idx].content = "Unable to generate response: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Compact Telemetry Context Builder (Fast Prefill)
 
     private func buildCompactSecurityContext(
         desktopStore: LimenDesktopStore,
         packetStore: PacketAnalyzerStore
     ) -> String {
         var lines: [String] = []
-        lines.append("Posture Score: \(desktopStore.defensiveScore)/100 | Processes: \(desktopStore.processes.count) | Listening Ports: \(desktopStore.listeningPortCount) | External Sockets: \(desktopStore.externalConnectionCount)")
+        lines.append("Score: \(desktopStore.defensiveScore)/100 | Procs: \(desktopStore.processes.count) | Listening: \(desktopStore.listeningPortCount) | External: \(desktopStore.externalConnectionCount)")
         if let stats = desktopStore.networkStats {
             lines.append("Traffic: RX \(LimenCore.formatBytesPerSecond(stats.bytesInPerSecond)), TX \(LimenCore.formatBytesPerSecond(stats.bytesOutPerSecond))")
         }
 
-        // Active anomalies (up to 6)
         if desktopStore.activeAnomalies.isEmpty {
-            lines.append("Active Anomalies: None")
+            lines.append("Anomalies: None")
         } else {
-            lines.append("Active Anomalies (\(desktopStore.activeAnomalies.count)):")
-            for a in desktopStore.activeAnomalies.prefix(6) {
-                let target = [a.relatedPid.map { "PID \($0)" }, a.relatedPort.map { "Port :\($0)" }].compactMap { $0 }.joined(separator: ", ")
-                lines.append("- [\(a.severity.rawValue)] \(a.title)\(target.isEmpty ? "" : " (\(target))"): \(a.description)")
+            lines.append("Anomalies (\(desktopStore.activeAnomalies.count)):")
+            for a in desktopStore.activeAnomalies.prefix(5) {
+                let target = [a.relatedPid.map { "PID \($0)" }, a.relatedPort.map { ":\($0)" }].compactMap { $0 }.joined(separator: " ")
+                lines.append("- [\(a.severity.rawValue)] \(a.title)\(target.isEmpty ? "" : " (\(target))")")
             }
         }
 
-        // Listening ports (prioritize LAN-exposed, up to 12)
+        // Prioritize LAN-exposed listening ports (compact cap of 8 for fast on-device inference)
         let listening = desktopStore.detailedPorts
             .filter { $0.state == .listening }
             .sorted { ($0.isLANExposed ? 0 : 1) < ($1.isLANExposed ? 0 : 1) }
         if !listening.isEmpty {
-            lines.append("Listening Ports (top \(min(12, listening.count)) of \(listening.count)):")
-            for p in listening.prefix(12) {
+            lines.append("Listening Ports (top \(min(8, listening.count)) of \(listening.count)):")
+            for p in listening.prefix(8) {
                 let scope = p.isLANExposed ? "LAN" : "LOCAL"
-                lines.append("- :\(p.number)/\(p.proto.rawValue) [\(scope), \(p.safetyLevel.label)] proc=\(p.processName ?? "unknown") pid=\(p.pid.map(String.init) ?? "-")")
+                lines.append("- :\(p.number)/\(p.proto.rawValue) [\(scope),\(p.safetyLevel.label)] \(p.processName ?? "unknown") (PID \(p.pid.map(String.init) ?? "-"))")
             }
         }
 
-        // External established connections (up to 10 unique remote+process)
+        // Top 6 unique external established connections
         var seenExt = Set<String>()
         var extLines: [String] = []
         for row in desktopStore.connectionRows where row.state == .established &&
@@ -243,32 +307,30 @@ final class LimenAIAssistant: ObservableObject {
             let key = "\(row.processName ?? "-")|\(row.remoteAddress):\(row.remotePort)"
             if seenExt.insert(key).inserted {
                 let host = desktopStore.resolvedHostnames[row.remoteAddress].map { " (\($0))" } ?? ""
-                extLines.append("- \(row.processName ?? "unknown") (PID \(row.pid.map(String.init) ?? "-")) -> \(row.remoteAddress):\(row.remotePort)\(host)")
-                if extLines.count >= 10 { break }
+                extLines.append("- \(row.processName ?? "unknown") -> \(row.remoteAddress):\(row.remotePort)\(host)")
+                if extLines.count >= 6 { break }
             }
         }
         if !extLines.isEmpty {
-            lines.append("External Established Connections:")
+            lines.append("External Connections:")
             lines.append(contentsOf: extLines)
         }
 
-        // Wi-Fi summary
         if let wifi = desktopStore.wifiReport, let link = wifi.currentInterface ?? wifi.allInterfaces.first {
             let chDesc = link.channel.map { "Ch \($0.number) (\($0.band.rawValue))" } ?? "-"
-            lines.append("Wi-Fi: \(link.interfaceName) health=\(wifi.healthScore)/100, sec=\(link.security ?? "unknown"), RSSI=\(link.rssi.map { "\($0)dBm" } ?? "-"), SNR=\(link.snr.map { "\($0)dB" } ?? "-"), \(chDesc), nearbyAPs=\(wifi.nearbyNetworks.count)")
+            lines.append("Wi-Fi: \(link.interfaceName) health=\(wifi.healthScore)/100, sec=\(link.security ?? "unknown"), RSSI=\(link.rssi.map { "\($0)dBm" } ?? "-"), SNR=\(link.snr.map { "\($0)dB" } ?? "-"), \(chDesc), nearby=\(wifi.nearbyNetworks.count)")
         }
 
-        // Loaded packet capture summary (if any)
         if !packetStore.allPackets.isEmpty {
             let name = packetStore.packetFileName ?? "capture"
-            var pktLine = "Packet Capture '\(name)': \(packetStore.allPackets.count) packets"
+            var pktLine = "PCAP '\(name)': \(packetStore.allPackets.count) pkts"
             if let exp = packetStore.expertReport {
-                pktLine += ", Expert(err=\(exp.errorCount), warn=\(exp.warnCount), retrans=\(exp.retransmissionCount), rst=\(exp.rstCount), zeroWin=\(exp.zeroWindowCount))"
+                pktLine += " (err=\(exp.errorCount), warn=\(exp.warnCount), retrans=\(exp.retransmissionCount), rst=\(exp.rstCount), zeroWin=\(exp.zeroWindowCount))"
             }
             lines.append(pktLine)
             if let exp = packetStore.expertReport, !exp.items.isEmpty {
-                for item in exp.items.prefix(5) {
-                    lines.append("  * Frame #\(item.packetNumber) [\(item.severity.rawValue)] \(item.title): \(item.detail)")
+                for item in exp.items.prefix(4) {
+                    lines.append("  * #\(item.packetNumber) [\(item.severity.rawValue)] \(item.title)")
                 }
             }
         }

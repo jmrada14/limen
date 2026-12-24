@@ -9,7 +9,7 @@ import SwiftUI
 
 struct AIAssistantView: View {
     @ObservedObject var assistant: LimenAIAssistant
-    @ObservedObject var desktopStore: LimenDesktopStore
+    let desktopStore: LimenDesktopStore
     @ObservedObject var packetStore: PacketAnalyzerStore
     @State private var inputText = ""
 
@@ -61,13 +61,14 @@ struct AIAssistantView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 14) {
                             ForEach(assistant.messages) { msg in
                                 messageRow(msg)
                                     .id(msg.id)
                             }
                         }
                         .padding(20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .onChange(of: assistant.messages.last?.content) { _, _ in
                         if let lastId = assistant.messages.last?.id {
@@ -128,6 +129,9 @@ struct AIAssistantView: View {
             .background(.bar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            assistant.prewarmIfAvailable()
+        }
     }
 
     private var emptyWelcomeView: some View {
@@ -193,7 +197,7 @@ struct AIAssistantView: View {
         HStack(alignment: .top, spacing: 10) {
             if msg.role == .user {
                 Spacer(minLength: 80)
-                Text(msg.content)
+                Text(verbatim: msg.content)
                     .font(.body)
                     .textSelection(.enabled)
                     .padding(.horizontal, 14)
@@ -210,14 +214,23 @@ struct AIAssistantView: View {
                     if msg.content.isEmpty && assistant.isGenerating {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("Analyzing live telemetry on-device…")
+                            Text("Analyzing live telemetry on Apple Silicon…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                    } else {
-                        Text(LocalizedStringKey(msg.content))
+                    } else if let attributed = try? AttributedString(
+                        markdown: msg.content,
+                        options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                    ) {
+                        Text(attributed)
                             .font(.body)
                             .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(verbatim: msg.content)
+                            .font(.body)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 14)
