@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Make this a menubar-only app (no dock icon) -->
+    <!-- Show desktop app in Dock and Cmd+Tab alongside MenuBarExtra companion -->
     <key>LSUIElement</key>
-    <true/>
+    <false/>
 
     <!-- App can be activated programmatically -->
     <key>NSSupportsAutomaticTermination</key>

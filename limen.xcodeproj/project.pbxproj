@@ -10,9 +10,22 @@
 		D02A16F02F06E6D000FFBBE0 /* limen.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = limen.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		D02A17002F06E6D100FFBBE0 /* Exceptions for "limen" folder in "limen" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = D02A16EF2F06E6D000FFBBE0 /* limen */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		D02A16F22F06E6D000FFBBE0 /* limen */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				D02A17002F06E6D100FFBBE0 /* Exceptions for "limen" folder in "limen" target */,
+			);
 			path = limen;
 			sourceTree = "<group>";
 		};
@@ -261,7 +274,7 @@
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = limen/Info.plist;
-				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_LSUIElement = NO;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -296,7 +309,7 @@
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = limen/Info.plist;
-				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_LSUIElement = NO;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
