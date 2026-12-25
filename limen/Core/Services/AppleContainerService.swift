@@ -505,8 +505,14 @@ public enum SandboxTraceEventType: String, CaseIterable, Codable, Equatable, Sen
     case deleted
     case pfQuarantined = "pf_quarantined"
     case pfReleased = "pf_released"
+    case autoQuarantined = "auto_quarantined"
     case networkPolicyUpdated = "net_policy_updated"
     case networkAction = "network"
+    case fileCopy = "cp"
+    case committed = "commit"
+    case exported = "export"
+    case ephemeralTask = "task"
+    case imageAction = "image"
     case policyBlocked = "policy_blocked"
     case systemAction = "system"
 }
@@ -1260,7 +1266,7 @@ public enum AppleContainerService {
 
     // MARK: - Subprocess Execution (Non-Blocking waitpid, Explicit PATH)
 
-    private struct CommandOutput {
+    struct CommandOutput {
         let exitCode: Int32
         let stdout: String
         let stderr: String
@@ -1268,7 +1274,7 @@ public enum AppleContainerService {
         let timedOut: Bool
     }
 
-    nonisolated private static func buildEnvironment() -> [String: String] {
+    nonisolated static func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let homeBin = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin")
         let required = "/usr/local/bin:/opt/homebrew/bin:\(homeBin):/usr/bin:/bin:/usr/sbin:/sbin"
@@ -1280,7 +1286,7 @@ public enum AppleContainerService {
         return env
     }
 
-    nonisolated private static func runCommand(
+    nonisolated static func runCommand(
         executable: String,
         arguments: [String],
         timeoutSeconds: Double = 30.0,
@@ -1903,7 +1909,7 @@ public enum AppleContainerService {
         return .failure(.commandFailed(err.isEmpty ? "Failed to delete sandbox '\(name)'." : err))
     }
 
-    nonisolated private static func truncate(_ text: String, max: Int) -> String? {
+    nonisolated static func truncate(_ text: String, max: Int) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.count <= max { return trimmed }

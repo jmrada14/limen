@@ -297,10 +297,15 @@ final class LimenDesktopStore: ObservableObject {
     )
     @Published var sandboxes: [AgentSandboxInstance] = []
     @Published var containerNetworks: [AppleContainerNetwork] = []
+    @Published var containerImages: [AppleContainerImage] = []
+    @Published var savedSandboxProfiles: [SavedSandboxProfile] = []
     @Published var sandboxPolicies: [String: SandboxNetworkPolicy] = [:]
     @Published var pfAppliedSandboxPolicies: [String: SandboxNetworkPolicy] = [:]
+    @Published var pfKernelStatus: PFKernelAnchorStatus?
+    @Published var lastTaskReceipt: SandboxTaskReceipt?
     @Published var sandboxDraft: SandboxCreatorDraft = SandboxCreatorDraft()
     @Published var sandboxTraces: [SandboxTraceEvent] = []
+    private var autoQuarantinedSandboxes: Set<String> = []
     @Published var isRefreshingSandboxes: Bool = false
     @Published var isPerformingSandboxAction: Bool = false
 
@@ -655,6 +660,11 @@ final class LimenDesktopStore: ObservableObject {
             if self.refreshTickCounter % 15 == 0 {
                 Task { [weak self] in
                     await self?.refreshUnifiedSecurityLogs()
+                }
+            }
+            if self.refreshTickCounter % 30 == 0 && !self.sandboxPolicies.isEmpty {
+                Task { [weak self] in
+                    await self?.refreshSandboxDynamicDNS(applyToKernel: true)
                 }
             }
             if self.selectedSection == .sandboxes && self.refreshTickCounter % 5 == 0 {
@@ -1012,6 +1022,12 @@ final class LimenDesktopStore: ObservableObject {
                     self.pendingLockdownState = nil
                     self.pendingSandboxPolicies = nil
                     self.statusBanner = successNote
+                    Task.detached(priority: .utility) { [weak self] in
+                        let kernel = FirewallContainmentService.readKernelAnchorStatus()
+                        await MainActor.run { [weak self] in
+                            self?.pfKernelStatus = kernel
+                        }
+                    }
                     self.appendTimelineEvent(SecurityTimelineEvent(
                         id: "tl-fw-\(UUID().uuidString)",
                         timestamp: Date(),
@@ -1443,15 +1459,27 @@ final class LimenDesktopStore: ObservableObject {
         isRefreshingSandboxes = true
         defer { isRefreshingSandboxes = false }
 
-        let result = await Task.detached(priority: .utility) { () -> (AppleContainerRuntimeState, [AgentSandboxInstance], [AppleContainerNetwork], [SandboxNetworkPolicy], [SandboxTraceEvent]) in
+        let result = await Task.detached(priority: .utility) { () -> (
+            AppleContainerRuntimeState,
+            [AgentSandboxInstance],
+            [AppleContainerNetwork],
+            [AppleContainerImage],
+            [SavedSandboxProfile],
+            [SandboxNetworkPolicy],
+            PFKernelAnchorStatus,
+            [SandboxTraceEvent]
+        ) in
             let runtime = AppleContainerService.detectRuntime()
             let traces = AppleContainerTraceStore.shared.load(limit: 250)
+            let profiles = SandboxProfileStore.shared.loadAll()
             var policies = SandboxNetworkPolicyStore.shared.loadAll()
+            let kernel = FirewallContainmentService.readKernelAnchorStatus()
             guard runtime.isReady else {
-                return (runtime, [], [], policies, traces)
+                return (runtime, [], [], [], profiles, policies, kernel, traces)
             }
             let list = (try? AppleContainerService.listSandboxes(includeStopped: true, managedOnly: false, includeStats: true).get()) ?? []
             let networks = (try? AppleContainerService.listNetworks().get()) ?? []
+            let images = (try? AppleContainerService.listImages().get()) ?? []
 
             // Keep saved policy VM IPs & gateways synchronized with live running instances.
             let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
@@ -1467,14 +1495,17 @@ final class LimenDesktopStore: ObservableObject {
                     }
                 }
             }
-            return (runtime, list, networks, policies, traces)
+            return (runtime, list, networks, images, profiles, policies, kernel, traces)
         }.value
 
         self.containerRuntimeState = result.0
         self.sandboxes = result.1
         self.containerNetworks = result.2
-        self.sandboxPolicies = Dictionary(uniqueKeysWithValues: result.3.map { ($0.sandboxName, $0) })
-        self.sandboxTraces = result.4
+        self.containerImages = result.3
+        self.savedSandboxProfiles = result.4
+        self.sandboxPolicies = Dictionary(uniqueKeysWithValues: result.5.map { ($0.sandboxName, $0) })
+        self.pfKernelStatus = result.6
+        self.sandboxTraces = result.7
     }
 
     func startContainerService() async -> String {
@@ -1813,6 +1844,262 @@ final class LimenDesktopStore: ObservableObject {
         sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
     }
 
+    // MARK: - Profiles, File Copy, Snapshots, Ephemeral Tasks, Images, PF Readback & Auto-Quarantine
+
+    func saveCurrentDraftAsProfile(name: String, summary: String, config: AgentSandboxConfig, policy: SandboxNetworkPolicy?) -> String {
+        let profile = SavedSandboxProfile(name: name, summary: summary, config: config, networkPolicy: policy)
+        switch SandboxProfileStore.shared.save(profile) {
+        case .success(let saved):
+            savedSandboxProfiles = SandboxProfileStore.shared.loadAll()
+            statusBanner = "Saved sandbox profile '\(saved.name)'."
+            return "Saved profile '\(saved.name)'."
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func applySavedProfileToDraft(_ profile: SavedSandboxProfile) {
+        let cfg = profile.config
+        sandboxDraft.preset = cfg.preset
+        sandboxDraft.image = cfg.image
+        sandboxDraft.cpus = cfg.cpus
+        sandboxDraft.memoryMB = cfg.memoryMB
+        sandboxDraft.readOnlyRootFS = cfg.readOnlyRootFS
+        sandboxDraft.tmpfsEnabled = !cfg.tmpfsPaths.isEmpty
+        sandboxDraft.networkMode = cfg.networkMode
+        sandboxDraft.customNetwork = cfg.customNetworkName
+        sandboxDraft.disableDNS = cfg.disableDNS
+        sandboxDraft.dnsServersText = cfg.dnsServers.joined(separator: ", ")
+        sandboxDraft.dnsDomain = cfg.dnsDomain
+        sandboxDraft.dnsSearchText = cfg.dnsSearchDomains.joined(separator: ", ")
+        sandboxDraft.mounts = cfg.mounts
+        sandboxDraft.ports = cfg.publishedPorts.map {
+            SandboxPortPublish(hostAddress: $0.hostAddress, hostPort: $0.hostPort, containerPort: $0.containerPort, proto: $0.proto)
+        }
+        sandboxDraft.sockets = cfg.publishedSockets
+        sandboxDraft.dropAllCaps = cfg.dropCapabilities.contains("ALL")
+        sandboxDraft.dropRiskyCaps = !cfg.dropCapabilities.isEmpty
+        sandboxDraft.initProcess = cfg.initProcess
+        sandboxDraft.rosetta = cfg.rosetta
+        sandboxDraft.forwardSSH = cfg.forwardSSHAgent
+        sandboxDraft.autoRemove = cfg.autoRemove
+        sandboxDraft.workdir = cfg.workdir
+        sandboxDraft.purpose = profile.summary
+        if let pol = profile.networkPolicy {
+            sandboxDraft.initialEgressMode = pol.egressMode == .quarantined ? .allowlist : pol.egressMode
+            sandboxDraft.initialBlockLAN = pol.blockPrivateLAN
+            sandboxDraft.initialRules = pol.rules
+        } else {
+            sandboxDraft.initialEgressMode = .unrestricted
+            sandboxDraft.initialBlockLAN = false
+            sandboxDraft.initialRules = []
+        }
+        statusBanner = "Loaded profile '\(profile.name)'."
+    }
+
+    func deleteSavedSandboxProfile(name: String) -> String {
+        _ = SandboxProfileStore.shared.delete(name: name)
+        savedSandboxProfiles = SandboxProfileStore.shared.loadAll()
+        return "Deleted profile '\(name)'."
+    }
+
+    func copySandboxFiles(
+        sandboxName: String,
+        direction: SandboxCopyDirection,
+        hostPath: String,
+        containerPath: String
+    ) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let inst = sandboxes.first(where: { $0.id == sandboxName })
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.copyFiles(
+                sandboxName: sandboxName,
+                direction: direction,
+                hostPath: hostPath,
+                containerPath: containerPath,
+                agentId: inst?.agentId,
+                sessionId: inst?.sessionId
+            )
+        }.value
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func commitAgentSandbox(name: String, imageReference: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.commitSandbox(name: name, imageReference: imageReference)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func exportAgentSandbox(name: String, outputPath: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.exportSandbox(name: name, outputPath: outputPath)
+        }.value
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func runEphemeralAgentTask(_ spec: SandboxEphemeralTaskSpec) async -> Result<SandboxTaskReceipt, SandboxServiceError> {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.runEphemeralTask(spec, dryRun: false)
+        }.value
+        if case .success(let receipt) = res {
+            lastTaskReceipt = receipt
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-sbx-task-\(receipt.taskId)",
+                timestamp: Date(),
+                source: .sandbox,
+                severity: receipt.exitCode == 0 ? .low : .medium,
+                title: "Ephemeral Task Exit \(receipt.exitCode): \(receipt.image)",
+                detail: "cmd='\(receipt.command.joined(separator: " ").prefix(80))' • destroyed=\(receipt.destroyed) • receipt:\(receipt.receiptSHA256.prefix(12))",
+                relatedPid: nil,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+        }
+        await refreshSandboxes()
+        return res
+    }
+
+    func pullContainerImage(reference: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.pullImage(reference: reference)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func deleteContainerImage(reference: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.deleteImage(reference: reference, force: true)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func pruneContainerImages() async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.pruneImages(allUnused: false)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func verifyKernelPFStatus() async -> String {
+        let status = await Task.detached(priority: .userInitiated) {
+            FirewallContainmentService.readKernelAnchorStatus()
+        }.value
+        pfKernelStatus = status
+        return status.detail
+    }
+
+    @discardableResult
+    func refreshSandboxDynamicDNS(applyToKernel: Bool) async -> String {
+        let outcome = await Task.detached(priority: .utility) { () -> (policies: [SandboxNetworkPolicy], tables: [String: [String]], changedRules: Int, kernelResult: ContainmentActionResult?) in
+            let res = SandboxNetworkPolicyStore.shared.refreshAllDynamicDNS()
+            var kRes: ContainmentActionResult? = nil
+            if applyToKernel && !res.tables.isEmpty && (geteuid() == 0 || FirewallContainmentService.hasCachedSudoTicket()) {
+                kRes = FirewallContainmentService.refreshKernelTables(res.tables)
+            }
+            return (res.policies, res.tables, res.changedRules, kRes)
+        }.value
+
+        if !outcome.policies.isEmpty {
+            self.sandboxPolicies = Dictionary(uniqueKeysWithValues: outcome.policies.map { ($0.sandboxName, $0) })
+        }
+        var msg = "Refreshed dynamic DNS (\(outcome.changedRules) rule(s) updated across \(outcome.tables.count) PF table(s))."
+        if case .success(let kMsg) = outcome.kernelResult {
+            msg += " \(kMsg)"
+        }
+        return msg
+    }
+
+    func evaluateAutoQuarantineIfNeeded(
+        for sandbox: AgentSandboxInstance,
+        summary: SandboxTrafficAnalysisSummary
+    ) {
+        guard let policy = sandboxPolicies[sandbox.id],
+              policy.autoQuarantineOnThreat,
+              policy.egressMode != .quarantined,
+              summary.shouldAutoQuarantine,
+              !autoQuarantinedSandboxes.contains(sandbox.id) else {
+            return
+        }
+        autoQuarantinedSandboxes.insert(sandbox.id)
+        let reason = summary.autoQuarantineReason ?? "Malicious traffic detected"
+        AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+            sandboxName: sandbox.id,
+            agentId: sandbox.agentId,
+            sessionId: sandbox.sessionId,
+            eventType: .autoQuarantined,
+            summary: "Auto-quarantined VM \(summary.vmIP) on threat: \(reason)",
+            vmIPAddress: summary.vmIP
+        ))
+        appendTimelineEvent(SecurityTimelineEvent(
+            id: "tl-sbx-autoq-\(sandbox.id)-\(Int64(Date().timeIntervalSince1970))",
+            timestamp: Date(),
+            source: .sandbox,
+            severity: .critical,
+            title: "Auto-Quarantined Sandbox '\(sandbox.id)'",
+            detail: reason,
+            relatedPid: nil,
+            relatedPort: nil,
+            relatedAddress: summary.vmIP
+        ))
+        quarantineAgentSandbox(instance: sandbox)
+    }
+
     func exportSandboxAuditJSON() -> Data? {
         struct SandboxAuditExport: Encodable {
             let exportedAt: Date
@@ -1841,6 +2128,8 @@ final class LimenDesktopStore: ObservableObject {
 
 @MainActor
 final class PacketAnalyzerStore: ObservableObject {
+    let captureController = LiveCaptureController()
+
     @Published var packetFileName: String?
     @Published var allPackets: [DissectedPacket] = []
     @Published var filteredPackets: [DissectedPacket] = []

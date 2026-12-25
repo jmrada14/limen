@@ -86,6 +86,14 @@ final class CLIAgentUsabilityTests: XCTestCase {
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "net-policy", "show", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "net-policy", "set", "sbx-1", "--mode", "allowlist", "--block-lan", "--allow", "api.github.com:443", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "net-policy", "add", "sbx-1", "--action", "block", "--direction", "egress", "--target", "any", "--port", "22", "--proto", "tcp", "--dry-run", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "net-policy", "verify", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "net-policy", "refresh-dns", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "task", "--preset", "airgapped", "--dry-run", "--json", "--", "uname", "-a"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "cp", "./a.txt", "sbx-1:/tmp/a.txt", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "commit", "sbx-1", "agent-snap:v1", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "image", "list", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "profile", "list", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "traffic", "sbx-1", "--pcap", "/tmp/out.pcap", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["capabilities", "--json"]))
     }
 }

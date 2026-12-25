@@ -27,6 +27,7 @@ struct AgentSandboxesView: View {
     @State private var draftError: String?
     @State private var newSocketHostPath: String = ""
     @State private var newSocketContainerPath: String = ""
+    @State private var saveProfileName: String = ""
 
     // Trace Ledger Filter State
     @State private var traceSearch = ""
@@ -35,7 +36,8 @@ struct AgentSandboxesView: View {
     enum SubTab: String, CaseIterable {
         case fleet = "Fleet & Inspector"
         case create = "Create Sandbox"
-        case networks = "Networks & Rules"
+        case tasksAndImages = "Tasks & Images"
+        case networks = "Networks & PF"
         case traces = "Trace Ledger"
     }
 
@@ -219,6 +221,16 @@ struct AgentSandboxesView: View {
                     fleetTab
                 case .create:
                     createTab
+                case .tasksAndImages:
+                    SandboxTasksAndImagesTab(
+                        store: store,
+                        actionFeedback: $actionFeedback,
+                        onUseImageInCreator: { imageRef in
+                            store.sandboxDraft.image = imageRef
+                            subTab = .create
+                            actionFeedback = "Selected image '\(imageRef)' in Create Sandbox."
+                        }
+                    )
                 case .networks:
                     SandboxNetworksAndRulesTab(
                         store: store,
@@ -235,6 +247,15 @@ struct AgentSandboxesView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .sheet(isPresented: Binding(
+            get: { packetStore.captureController.showPasswordSheet },
+            set: { packetStore.captureController.showPasswordSheet = $0 }
+        )) {
+            SandboxCapturePasswordSheet(
+                captureController: packetStore.captureController,
+                packetStore: packetStore
+            )
+        }
         .task {
             await store.refreshSandboxes()
         }
@@ -250,7 +271,7 @@ struct AgentSandboxesView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 500)
+            .frame(width: 590)
 
             StatusPill(text: runtimeLabel, color: runtimeTint)
 
@@ -598,6 +619,19 @@ struct AgentSandboxesView: View {
                 actionFeedback: $actionFeedback
             )
 
+            SandboxGlassBoxTrafficCard(
+                store: store,
+                packetStore: packetStore,
+                sandbox: s,
+                actionFeedback: $actionFeedback
+            )
+
+            SandboxStagingAndSnapshotCard(
+                store: store,
+                sandbox: s,
+                actionFeedback: $actionFeedback
+            )
+
             SectionCard(title: "Traced Exec Console", subtitle: "Every command is logged to sandbox-traces.jsonl") {
                 HStack(spacing: 8) {
                     TextField("Command (runs via /bin/sh -c)", text: $execCommand)
@@ -689,7 +723,35 @@ struct AgentSandboxesView: View {
     private var createTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                SectionCard(title: "1. Security Preset", subtitle: "One-click isolation profiles tailored for agent workloads") {
+                SectionCard(title: "1. Security Preset & Saved Profiles", subtitle: "Choose a built-in isolation profile or load/save a custom reusable profile") {
+                    if !store.savedSandboxProfiles.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Saved Custom Profiles (right-click to delete)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(store.savedSandboxProfiles) { prof in
+                                        Button {
+                                            store.applySavedProfileToDraft(prof)
+                                            actionFeedback = "Loaded profile '\(prof.name)'."
+                                        } label: {
+                                            Label(prof.name, systemImage: "bookmark.fill")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .help("\(prof.config.image) • \(prof.config.cpus) vCPU • \(prof.summary)")
+                                        .contextMenu {
+                                            Button("Delete Profile '\(prof.name)'", role: .destructive) {
+                                                actionFeedback = store.deleteSavedSandboxProfile(name: prof.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 10)], spacing: 10) {
                         ForEach(SandboxSecurityPreset.allCases) { preset in
                             Button {
@@ -1045,6 +1107,28 @@ struct AgentSandboxesView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
+                        TextField("Profile name (e.g. python-reviewer)", text: $saveProfileName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 200)
+                            .controlSize(.small)
+
+                        Button {
+                            let pName = saveProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !pName.isEmpty else { return }
+                            actionFeedback = store.saveCurrentDraftAsProfile(
+                                name: pName,
+                                summary: store.sandboxDraft.purpose,
+                                config: draftConfig,
+                                policy: draftInitialPolicy
+                            )
+                            saveProfileName = ""
+                        } label: {
+                            Label("Save Profile", systemImage: "bookmark.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(saveProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftValidationError != nil)
+
                         Spacer()
 
                         Button {
@@ -1291,7 +1375,9 @@ struct AgentSandboxesView: View {
         case .deleted: return .orange
         case .pfQuarantined, .policyBlocked: return .red
         case .pfReleased: return .teal
+        case .autoQuarantined: return .red
         case .networkPolicyUpdated, .networkAction: return .indigo
+        case .fileCopy, .committed, .exported, .ephemeralTask, .imageAction: return .cyan
         case .systemAction: return .purple
         }
     }

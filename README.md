@@ -34,7 +34,7 @@ A responsive SwiftUI desktop app paired with a lightweight menu bar status popov
 | `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **8 live read-only tools**, tool-call pills, and human-confirmed containment playbooks — zero telemetry leaves your Mac. |
 | `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
 | `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
-| `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets (`Air-Gapped`, `Read-Only Workspace`, `Scoped Coding Agent`, `Custom`), multi-port publishing, DNS & `vmnet` network manager, live per-sandbox **PF Firewall Rules** (`HTTPS-Only`, `Allowlist`, `Anti-SSRF LAN Block`), traced `exec`, live logs/stats, config cloning, and one-click **PF VM Quarantine**. |
+| `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets & **Saved Custom Profiles**, multi-port/socket publishing, `vmnet` network & **OCI Image Manager**, **Glass-Box Live Traffic Capture & 1-Click Rule Learning**, **Zero-Mount Ephemeral Task Runner & `cp` Staging**, live per-sandbox **PF Firewall Rules** (PF tables, CDN DNS refresh, kernel `-sr` verification, auto-quarantine), and traced `exec`. |
 
 ### 2. Active Network & Process Containment
 - **Isolated PF Anchor (`com.apple/limen.defense`):** Enforces kernel firewall rules via `/sbin/pfctl -E` without ever modifying `/etc/pf.conf` or Apple's system anchors.
@@ -75,7 +75,9 @@ Built on Apple's open-source [`apple/container`](https://github.com/apple/contai
 - **Controllable Presets:** `airgapped` (internal `vmnet` `limen-internal` + `--no-dns` + read-only rootfs + `--cap-drop ALL` + no mounts), `workspace-ro` (read-only `/workspace` bind + internal `vmnet`), `workspace-rw` (writable scoped `/workspace` + default `vmnet` + risky caps dropped), and `custom`.
 - **Hard-Blocked Sensitive Host Mounts:** Resolves symlinks and blocks mounting `/`, `/etc`, `~`, `~/.ssh`, `~/Library/Keychains`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.kube`, and Limen app data; rejects commas in bind paths and redacts sensitive `-e KEY=...` values in previews and trace logs.
 - **Provenance & Trace Ledger:** Stamps every VM with OCI labels (`com.limen.managed`, `com.limen.preset`, `com.limen.agent`, `com.limen.session`, `com.limen.config_sha256`) and logs all lifecycle actions, `exec` commands (exit code, duration, output preview), and PF quarantines to `~/Library/Application Support/Limen/sandbox-traces.jsonl`.
-- **Per-Sandbox PF Firewall Rules & Anti-SSRF:** Enforce fine-grained kernel rules per VM IP inside `com.apple/limen.defense` — switch between `unrestricted`, `https-only`, `allowlist` (zero-trust egress), and `quarantined`, toggle **Block Private LAN** (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`), add allow/block rules by domain (auto-resolved to validated IPs), IP/CIDR, port, and protocol, or apply quick templates (`GitHub`, `PyPI`, `npm`, `Block SSH :22`, `Block Cloud Metadata`). Persisted at `~/Library/Application Support/Limen/sandbox-network-policies.json`.
+- **Per-Sandbox PF Firewall Rules, Dynamic PF Tables & Kernel Verification:** Enforce fine-grained kernel rules per VM IP inside `com.apple/limen.defense` — switch between `unrestricted`, `https-only`, `allowlist`, and `quarantined`, toggle **Block Private LAN** (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`), compile hostname rules into hot-reloadable **PF tables (`<limen_r_...>`)** for rotating CDN IPs (`refresh-dns`), verify live loaded kernel rules (`pfctl -sr`), and enable **Auto-Quarantine on NIDS / IOC Hit**.
+- **Glass-Box Live Traffic Capture & 1-Click Rule Learning:** Auto-detects the `bridge*`/`vmenet*` interface for any running sandbox, captures `host <vmIP>` traffic live, extracts DNS, TLS SNI + JA3, and HTTP destinations, and lets you click **`+ Allow` / `+ Block`** straight from observed traffic.
+- **Zero-Mount Ephemeral Task Runner, `cp` Staging, Snapshots & Profiles:** Run untrusted jobs with zero host bind mounts (`limen sandbox task`) using guarded `container copy` stage-in/out (blocking `~/.ssh`, Keychains, `LaunchAgents`) and emitting a tamper-evident `receiptSHA256`; commit/export filesystem snapshots, manage local OCI images (`container image`), and save reusable custom profiles (`sandbox-profiles.json`).
 - **Virtual Networks (`vmnet`) & Multi-Port Controls:** List, create (`--internal`, custom `--subnet`), and delete Apple `vmnet` networks; publish multiple `127.0.0.1` or LAN ports with quick dev presets (`8080→80`, `3000→3000`, `8000→8000`, `5173→5173`), Unix sockets (`--publish-socket`), and multi-DNS / search-domain controls.
 
 ---
@@ -129,7 +131,7 @@ xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destin
 
 ### Tests & Benchmarks
 ```bash
-# Run full suite (76 unit & integration tests)
+# Run full suite (80 unit & integration tests)
 swift test
 
 # Run Apple Silicon benchmarks (must run in Release mode)
@@ -208,7 +210,12 @@ limen sandbox run --preset airgapped --name agent-sbx-demo --dry-run --json
 limen sandbox run --preset workspace-ro --workspace . --block-lan --egress https-only --agent coder --session s1
 limen sandbox network list --json
 limen sandbox network create agent-isolated --internal --subnet 10.88.0.0/24 --json
-limen sandbox net-policy set agent-sbx-demo --mode allowlist --block-lan --allow api.github.com:443 --dry-run --json
+limen sandbox net-policy set agent-sbx-demo --mode allowlist --block-lan --auto-quarantine --allow api.github.com:443 --dry-run --json
+limen sandbox net-policy verify --json
+limen sandbox task --preset airgapped --stage-in ./job.py:/tmp/work/job.py --dry-run --json -- python3 /tmp/work/job.py
+limen sandbox profile save python-reviewer --image python:3.12-slim --preset workspace-ro --egress allowlist --block-lan --allow pypi.org:443 --json
+limen sandbox run --profile python-reviewer --workspace . --dry-run --json
+limen sandbox image list --json
 limen sandbox exec agent-sbx-demo --agent coder -- uname -a
 limen sandbox quarantine agent-sbx-demo --dry-run --json
 limen sandbox trace --limit 20 --json
@@ -279,7 +286,10 @@ limen/
 │   │   └── Services/
 │   │       ├── AnomalyDetectionService.swift
 │   │       ├── AppleContainerService.swift     # Native Apple Container VM sandboxes & trace ledger
-│   │       ├── SandboxNetworkPolicyService.swift # Per-sandbox PF rules, templates & vmnet models
+│   │       ├── SandboxNetworkPolicyService.swift # Per-sandbox PF tables, rules & vmnet models
+│   │       ├── SandboxProfileStore.swift       # Saved reusable custom sandbox + PF profiles
+│   │       ├── SandboxTaskAndImageService.swift # Zero-mount ephemeral tasks, cp, commit & OCI images
+│   │       ├── SandboxTrafficInspector.swift   # Glass-Box traffic attribution, rule learner & auto-quarantine
 │   │       ├── CodeSignatureInspector.swift    # SecCode trust, path check, Mach-O entitlements
 │   │       ├── DisplayFilterEngine.swift       # Compiled Wireshark-style -Y engine
 │   │       ├── ExtendedProtocolDissectors.swift # QUIC, DHCP, NTP, SSH, WebSocket
@@ -320,7 +330,7 @@ limen/
 │   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
 │   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
 │   └── LimenCLI/Main.swift
-└── Tests/LimenTests/                           # 76 tests (Agent Sandboxes, Active Defense, CLI,
+└── Tests/LimenTests/                           # 80 tests (Agent Sandboxes, Active Defense, CLI,
                                                 # Wireshark, Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 

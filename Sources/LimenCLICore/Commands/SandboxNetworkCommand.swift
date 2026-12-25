@@ -218,6 +218,8 @@ public struct SandboxNetPolicyCommand: AsyncParsableCommand {
         """,
         subcommands: [
             SandboxNetPolicyShowCommand.self,
+            SandboxNetPolicyVerifyCommand.self,
+            SandboxNetPolicyRefreshDNSCommand.self,
             SandboxNetPolicySetCommand.self,
             SandboxNetPolicyAddCommand.self,
             SandboxNetPolicyRemoveCommand.self,
@@ -305,6 +307,89 @@ public struct SandboxNetPolicyShowCommand: AsyncParsableCommand {
     }
 }
 
+public struct SandboxNetPolicyVerifyCommand: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
+        commandName: "verify",
+        abstract: "Read back live kernel PF rules and dynamic tables loaded inside com.apple/limen.defense."
+    )
+
+    @Flag(name: .long, help: "Output JSON.")
+    var json: Bool = false
+
+    public init() {}
+
+    public func run() async throws {
+        let status = FirewallContainmentService.readKernelAnchorStatus()
+        if json {
+            try JSONOutput.printJSON(status)
+            return
+        }
+        let style = ANSIStyle.standard
+        print(style.bold("Kernel PF Anchor (\(status.anchor)): ") +
+              (status.privilegeAvailable
+               ? (status.isAnchorPopulated ? style.green("ACTIVE") : style.yellow("EMPTY"))
+               : style.yellow("SUDO REQUIRED")))
+        print("  Detail : \(status.detail)")
+        if !status.tables.isEmpty {
+            print("  Tables : \(status.tables.joined(separator: ", "))")
+        }
+        for line in status.loadedRules {
+            print("    \(line)")
+        }
+    }
+}
+
+public struct SandboxNetPolicyRefreshDNSCommand: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
+        commandName: "refresh-dns",
+        abstract: "Re-resolve all hostname rules across saved sandbox policies and optionally hot-reload kernel PF tables."
+    )
+
+    @Flag(name: .long, help: "Hot-reload updated IPs directly into live kernel PF tables (`pfctl -T replace`, requires sudo).")
+    var apply: Bool = false
+
+    @Flag(name: .long, help: "Output JSON.")
+    var json: Bool = false
+
+    public init() {}
+
+    struct RefreshPayload: Encodable {
+        let ok: Bool
+        let changedRules: Int
+        let tableCount: Int
+        let appliedKernelTables: Bool
+        let message: String
+    }
+
+    public func run() async throws {
+        let result = SandboxNetworkPolicyStore.shared.refreshAllDynamicDNS()
+        var applied = false
+        var msg = "Refreshed dynamic DNS targets (\(result.changedRules) rule(s) changed across \(result.tables.count) PF table(s))."
+        if apply && !result.tables.isEmpty {
+            switch FirewallContainmentService.refreshKernelTables(result.tables) {
+            case .success(let applyMsg):
+                applied = true
+                msg += " \(applyMsg)"
+            case .requiresPassword:
+                msg += " Run with sudo to hot-reload live kernel PF tables."
+            case .authFailed(let err), .blockedSafety(let err), .failed(let err):
+                msg += " Kernel table update warning: \(err)"
+            }
+        }
+        if json {
+            try JSONOutput.printJSON(RefreshPayload(
+                ok: true,
+                changedRules: result.changedRules,
+                tableCount: result.tables.count,
+                appliedKernelTables: applied,
+                message: msg
+            ))
+        } else {
+            print(msg)
+        }
+    }
+}
+
 public struct SandboxNetPolicySetCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "set",
@@ -328,6 +413,12 @@ public struct SandboxNetPolicySetCommand: AsyncParsableCommand {
 
     @Flag(name: .long, help: "Disable automatic DNS allowance in restricted egress modes.")
     var noDns: Bool = false
+
+    @Flag(name: .long, help: "Automatically PF-quarantine this sandbox VM if NIDS or Threat Intel flags malicious traffic.")
+    var autoQuarantine: Bool = false
+
+    @Flag(name: .long, help: "Disable automatic threat-triggered PF quarantine.")
+    var noAutoQuarantine: Bool = false
 
     @Option(name: .long, help: "Add an outbound ALLOW rule as <target>[:port[/proto]] (repeatable).")
     var allow: [String] = []
@@ -361,6 +452,8 @@ public struct SandboxNetPolicySetCommand: AsyncParsableCommand {
         if allowLan { policy.blockPrivateLAN = false }
         if allowDns { policy.allowDNS = true }
         if noDns { policy.allowDNS = false }
+        if autoQuarantine { policy.autoQuarantineOnThreat = true }
+        if noAutoQuarantine { policy.autoQuarantineOnThreat = false }
         if clearRules { policy.rules.removeAll() }
 
         for spec in allow {

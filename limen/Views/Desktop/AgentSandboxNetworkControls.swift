@@ -19,6 +19,7 @@ struct SandboxNetworkPolicyEditorCard: View {
     @State private var draftMode: SandboxEgressMode = .unrestricted
     @State private var draftBlockLAN: Bool = false
     @State private var draftAllowDNS: Bool = true
+    @State private var draftAutoQuarantine: Bool = false
     @State private var draftRules: [SandboxNetworkRule] = []
     @State private var showPFPreview: Bool = false
 
@@ -39,6 +40,7 @@ struct SandboxNetworkPolicyEditorCard: View {
             egressMode: draftMode,
             blockPrivateLAN: draftBlockLAN,
             allowDNS: draftAllowDNS,
+            autoQuarantineOnThreat: draftAutoQuarantine,
             rules: draftRules
         )
     }
@@ -70,6 +72,7 @@ struct SandboxNetworkPolicyEditorCard: View {
         a.egressMode == b.egressMode
             && a.blockPrivateLAN == b.blockPrivateLAN
             && a.allowDNS == b.allowDNS
+            && a.autoQuarantineOnThreat == b.autoQuarantineOnThreat
             && a.rules == b.rules
     }
 
@@ -97,9 +100,10 @@ struct SandboxNetworkPolicyEditorCard: View {
                     .foregroundStyle(.secondary)
 
                 if draftMode != .quarantined {
-                    HStack(spacing: 18) {
+                    HStack(spacing: 16) {
                         Toggle("Block Private LAN (Anti-SSRF)", isOn: $draftBlockLAN)
                         Toggle("Allow DNS (:53)", isOn: $draftAllowDNS)
+                        Toggle("Auto-Quarantine on Threat", isOn: $draftAutoQuarantine)
                     }
                     .controlSize(.small)
 
@@ -293,11 +297,13 @@ struct SandboxNetworkPolicyEditorCard: View {
             draftMode = saved.egressMode
             draftBlockLAN = saved.blockPrivateLAN
             draftAllowDNS = saved.allowDNS
+            draftAutoQuarantine = saved.autoQuarantineOnThreat
             draftRules = saved.rules
         } else {
             draftMode = .unrestricted
             draftBlockLAN = false
             draftAllowDNS = true
+            draftAutoQuarantine = false
             draftRules = []
         }
         ruleError = nil
@@ -536,6 +542,7 @@ struct SandboxNetworksAndRulesTab: View {
     @State private var newNetInternal = true
     @State private var newNetSubnet = ""
     @State private var showCombinedPF = false
+    @State private var showKernelPF = false
 
     private var sortedPolicies: [SandboxNetworkPolicy] {
         Array(store.sandboxPolicies.values).sorted {
@@ -646,14 +653,38 @@ struct SandboxNetworksAndRulesTab: View {
                 }
 
                 SectionCard(
-                    title: "Per-Sandbox PF Firewall Policies",
-                    subtitle: "Enforced inside \(FirewallContainmentService.pfAnchorName) without touching /etc/pf.conf"
+                    title: "Per-Sandbox PF Firewall Policies & Live Kernel Verification",
+                    subtitle: "Enforced inside \(FirewallContainmentService.pfAnchorName) with dynamic PF tables for CDN domains"
                 ) {
                     HStack(spacing: 8) {
+                        if let k = store.pfKernelStatus {
+                            StatusPill(
+                                text: k.privilegeAvailable
+                                    ? (k.isAnchorPopulated ? "KERNEL ACTIVE (\(k.loadedRules.count))" : "KERNEL EMPTY")
+                                    : "KERNEL UNVERIFIED",
+                                color: k.privilegeAvailable ? (k.isAnchorPopulated ? .green : .yellow) : .secondary
+                            )
+                        }
                         Text("\(sortedPolicies.count) sandbox policy set(s) saved")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
+                        Button {
+                            Task { actionFeedback = await store.refreshSandboxDynamicDNS(applyToKernel: true) }
+                        } label: {
+                            Label("Refresh CDN DNS", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            Task { actionFeedback = await store.verifyKernelPFStatus() }
+                        } label: {
+                            Label("Verify Kernel PF", systemImage: "checkmark.shield")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
                         Button {
                             store.applyAllSandboxPoliciesToPF()
                         } label: {
@@ -662,6 +693,18 @@ struct SandboxNetworksAndRulesTab: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(sortedPolicies.isEmpty || store.isApplyingFirewall)
+                    }
+
+                    if let k = store.pfKernelStatus, k.privilegeAvailable && !k.loadedRules.isEmpty {
+                        DisclosureGroup("Loaded Kernel Rules (\(k.loadedRules.count) rule(s), \(k.tables.count) table(s))", isExpanded: $showKernelPF) {
+                            Text(k.loadedRules.joined(separator: "\n"))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .font(.caption)
                     }
 
                     if sortedPolicies.isEmpty {

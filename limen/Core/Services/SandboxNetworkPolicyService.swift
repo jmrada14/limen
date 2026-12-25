@@ -259,6 +259,19 @@ public struct SandboxNetworkRule: Identifiable, Codable, Equatable, Sendable {
         return t.isEmpty || t == "any" || t == "*"
     }
 
+    public var isHostnameTarget: Bool {
+        guard !isAnyTarget else { return false }
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        return FirewallContainmentService.validateIPOrCIDR(trimmed) == nil
+            && SandboxNetworkPolicy.isValidHostname(trimmed)
+    }
+
+    /// Deterministic PF table identifier (`<= 31` chars, strictly `[a-z0-9_]`) for dynamic CDN/DNS hostname rules.
+    nonisolated public func pfTableName(sandboxName: String) -> String {
+        let digest = HostSecurityAuditor.sha256Hex(data: Data("\(sandboxName)|\(id)|\(target.lowercased())".utf8))
+        return "limen_r_\(digest.prefix(12))"
+    }
+
     public var displayTarget: String {
         let base = isAnyTarget ? "any" : target
         if let port {
@@ -409,6 +422,7 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
     public var egressMode: SandboxEgressMode
     public var blockPrivateLAN: Bool
     public var allowDNS: Bool
+    public var autoQuarantineOnThreat: Bool
     public var rules: [SandboxNetworkRule]
     public var updatedAt: Date
 
@@ -419,6 +433,10 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         "169.254.0.0/16",
     ]
 
+    private enum CodingKeys: String, CodingKey {
+        case sandboxName, vmIPAddress, gatewayIP, egressMode, blockPrivateLAN, allowDNS, autoQuarantineOnThreat, rules, updatedAt
+    }
+
     nonisolated public init(
         sandboxName: String,
         vmIPAddress: String? = nil,
@@ -426,6 +444,7 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         egressMode: SandboxEgressMode = .unrestricted,
         blockPrivateLAN: Bool = false,
         allowDNS: Bool = true,
+        autoQuarantineOnThreat: Bool = false,
         rules: [SandboxNetworkRule] = [],
         updatedAt: Date = Date()
     ) {
@@ -435,8 +454,22 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         self.egressMode = egressMode
         self.blockPrivateLAN = blockPrivateLAN
         self.allowDNS = allowDNS
+        self.autoQuarantineOnThreat = autoQuarantineOnThreat
         self.rules = rules
         self.updatedAt = updatedAt
+    }
+
+    nonisolated public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sandboxName = try c.decode(String.self, forKey: .sandboxName)
+        self.vmIPAddress = try c.decodeIfPresent(String.self, forKey: .vmIPAddress)
+        self.gatewayIP = try c.decodeIfPresent(String.self, forKey: .gatewayIP)
+        self.egressMode = try c.decodeIfPresent(SandboxEgressMode.self, forKey: .egressMode) ?? .unrestricted
+        self.blockPrivateLAN = try c.decodeIfPresent(Bool.self, forKey: .blockPrivateLAN) ?? false
+        self.allowDNS = try c.decodeIfPresent(Bool.self, forKey: .allowDNS) ?? true
+        self.autoQuarantineOnThreat = try c.decodeIfPresent(Bool.self, forKey: .autoQuarantineOnThreat) ?? false
+        self.rules = try c.decodeIfPresent([SandboxNetworkRule].self, forKey: .rules) ?? []
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public var hasActiveRestrictions: Bool {
@@ -531,8 +564,47 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         return ips
     }
 
-    /// Compiles this sandbox's policy into strict `pf.conf(5)` rules for `com.apple/limen.defense`.
+    /// Returns `(tableName, validatedIPs)` pairs for all resolved hostname rules matching the VM's IP family.
+    /// Must be emitted at the top of a PF anchor before any `pass`/`block` filter rules.
+    nonisolated public func pfTableDefinitions(overrideVMIP: String? = nil) -> [(name: String, ips: [String])] {
+        guard hasActiveRestrictions, egressMode != .quarantined else { return [] }
+        guard let rawVMIP = overrideVMIP ?? vmIPAddress,
+              let vmIP = FirewallContainmentService.validateIPOrCIDR(rawVMIP) else {
+            return []
+        }
+        let isVMV6 = vmIP.contains(":")
+        var tables: [(name: String, ips: [String])] = []
+        var seen: Set<String> = []
+        for rule in rules where rule.isHostnameTarget {
+            let matchingIPs = rule.resolvedIPs
+                .compactMap { FirewallContainmentService.validateIPOrCIDR($0) }
+                .filter { $0.contains(":") == isVMV6 }
+            guard !matchingIPs.isEmpty else { continue }
+            let tName = rule.pfTableName(sandboxName: sandboxName)
+            if !seen.contains(tName) {
+                seen.insert(tName)
+                tables.append((tName, matchingIPs))
+            }
+        }
+        return tables
+    }
+
+    /// Compiles this sandbox's complete standalone `pf.conf(5)` snippet (tables first, then filter rules).
     nonisolated public func renderPFRules(
+        overrideVMIP: String? = nil,
+        overrideGateway: String? = nil
+    ) -> [String] {
+        let filterLines = renderFilterRulesOnly(overrideVMIP: overrideVMIP, overrideGateway: overrideGateway)
+        guard !filterLines.isEmpty else { return [] }
+        let tableLines = pfTableDefinitions(overrideVMIP: overrideVMIP).map {
+            "table <\($0.name)> persist { \($0.ips.joined(separator: ", ")) }"
+        }
+        return tableLines + filterLines
+    }
+
+    /// Compiles only the filter (`pass` / `block`) lines for `com.apple/limen.defense`
+    /// (used by `FirewallContainmentService.renderPFAnchorRules` after emitting all anchor tables at the top).
+    nonisolated public func renderFilterRulesOnly(
         overrideVMIP: String? = nil,
         overrideGateway: String? = nil
     ) -> [String] {
@@ -555,7 +627,7 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
 
         // 1. Explicit BLOCK rules take highest precedence.
         for rule in rules where rule.action == .block {
-            lines.append(contentsOf: Self.renderSingleRule(rule, vmIP: vmIP))
+            lines.append(contentsOf: Self.renderSingleRule(rule, sandboxName: sandboxName, vmIP: vmIP))
         }
 
         // 2. Anti-SSRF Private LAN protection (permits VM gateway DNS first if allowDNS is enabled).
@@ -570,7 +642,7 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
 
         // 3. Explicit ALLOW rules.
         for rule in rules where rule.action == .allow {
-            lines.append(contentsOf: Self.renderSingleRule(rule, vmIP: vmIP))
+            lines.append(contentsOf: Self.renderSingleRule(rule, sandboxName: sandboxName, vmIP: vmIP))
         }
 
         // 4. Mode defaults.
@@ -595,20 +667,12 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         return lines
     }
 
-    nonisolated private static func renderSingleRule(_ rule: SandboxNetworkRule, vmIP: String) -> [String] {
-        let targets: [String]
-        if rule.isAnyTarget {
-            targets = ["any"]
-        } else if let direct = FirewallContainmentService.validateIPOrCIDR(rule.target) {
-            targets = [direct]
-        } else {
-            let validResolved = rule.resolvedIPs.compactMap { FirewallContainmentService.validateIPOrCIDR($0) }
-            guard !validResolved.isEmpty else {
-                return ["# Skipped unresolved hostname '\(rule.target)' (rule \(rule.id))"]
-            }
-            targets = validResolved
-        }
-
+    nonisolated private static func renderSingleRule(
+        _ rule: SandboxNetworkRule,
+        sandboxName: String,
+        vmIP: String
+    ) -> [String] {
+        let isVMV6 = vmIP.contains(":")
         let lowerProto = rule.proto.lowercased()
         let protoClause: String
         if lowerProto == "tcp" {
@@ -625,25 +689,51 @@ public struct SandboxNetworkPolicy: Identifiable, Codable, Equatable, Sendable {
         let verb = rule.action == .allow ? "pass quick" : "block drop quick"
         let tail = rule.action == .allow ? " keep state" : ""
 
-        var out: [String] = []
-        for target in targets {
-            let isVMV6 = vmIP.contains(":")
-            let isTargetV6 = target.contains(":")
-            if target != "any" && isVMV6 != isTargetV6 {
-                // Skip mismatched address family so pfctl never rejects mixed inet/inet6 in one rule.
-                continue
+        // Hostname targets compile to a PF table `<limen_r_...>` so CDN IP rotations can hot-reload via `pfctl -T replace`.
+        if rule.isHostnameTarget {
+            let validResolved = rule.resolvedIPs
+                .compactMap { FirewallContainmentService.validateIPOrCIDR($0) }
+                .filter { $0.contains(":") == isVMV6 }
+            guard !validResolved.isEmpty else {
+                return ["# Skipped unresolved hostname '\(rule.target)' (rule \(rule.id))"]
             }
+            let tableRef = "<\(rule.pfTableName(sandboxName: sandboxName))>"
             switch rule.direction {
             case .egress:
-                out.append("\(verb) \(protoClause)from \(vmIP) to \(target)\(portClause)\(tail)")
+                return ["\(verb) \(protoClause)from \(vmIP) to \(tableRef)\(portClause)\(tail)"]
             case .ingress:
-                out.append("\(verb) \(protoClause)from \(target) to \(vmIP)\(portClause)\(tail)")
+                return ["\(verb) \(protoClause)from \(tableRef) to \(vmIP)\(portClause)\(tail)"]
             case .both:
-                out.append("\(verb) \(protoClause)from \(vmIP) to \(target)\(portClause)\(tail)")
-                out.append("\(verb) \(protoClause)from \(target) to \(vmIP)\(portClause)\(tail)")
+                return [
+                    "\(verb) \(protoClause)from \(vmIP) to \(tableRef)\(portClause)\(tail)",
+                    "\(verb) \(protoClause)from \(tableRef) to \(vmIP)\(portClause)\(tail)",
+                ]
             }
         }
-        return out
+
+        let target: String
+        if rule.isAnyTarget {
+            target = "any"
+        } else if let direct = FirewallContainmentService.validateIPOrCIDR(rule.target) {
+            if direct.contains(":") != isVMV6 {
+                return []
+            }
+            target = direct
+        } else {
+            return ["# Skipped invalid target '\(rule.target)' (rule \(rule.id))"]
+        }
+
+        switch rule.direction {
+        case .egress:
+            return ["\(verb) \(protoClause)from \(vmIP) to \(target)\(portClause)\(tail)"]
+        case .ingress:
+            return ["\(verb) \(protoClause)from \(target) to \(vmIP)\(portClause)\(tail)"]
+        case .both:
+            return [
+                "\(verb) \(protoClause)from \(vmIP) to \(target)\(portClause)\(tail)",
+                "\(verb) \(protoClause)from \(target) to \(vmIP)\(portClause)\(tail)",
+            ]
+        }
     }
 }
 
@@ -702,6 +792,49 @@ public final class SandboxNetworkPolicyStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Re-resolves all hostname rules across saved policies (unioning previous + fresh CDN IPs up to 12 entries
+    /// so active CDN edges don't flap) and returns updated policies + live PF table mappings.
+    public func refreshAllDynamicDNS() -> (policies: [SandboxNetworkPolicy], tables: [String: [String]], changedRules: Int) {
+        let snapshot = loadAll()
+        guard !snapshot.isEmpty else { return ([], [:], 0) }
+
+        var updatedList: [SandboxNetworkPolicy] = []
+        var tableMap: [String: [String]] = [:]
+        var changedCount = 0
+
+        for var policy in snapshot {
+            var policyChanged = false
+            for idx in policy.rules.indices where policy.rules[idx].isHostnameTarget {
+                let host = policy.rules[idx].target.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fresh = SandboxNetworkPolicy.resolveHostname(host, maxAddresses: 8)
+                if !fresh.isEmpty {
+                    // Keep fresh IPs first, then retain recent previous IPs (capped at 12) for smooth CDN rollover.
+                    var merged: [String] = []
+                    for ip in fresh + policy.rules[idx].resolvedIPs {
+                        if !merged.contains(ip) && merged.count < 12 {
+                            merged.append(ip)
+                        }
+                    }
+                    if Set(merged) != Set(policy.rules[idx].resolvedIPs) {
+                        policy.rules[idx].resolvedIPs = merged
+                        policyChanged = true
+                        changedCount += 1
+                    }
+                }
+            }
+            if policyChanged {
+                policy.updatedAt = Date()
+                upsert(policy)
+            }
+            for def in policy.pfTableDefinitions() {
+                tableMap[def.name] = def.ips
+            }
+            updatedList.append(policy)
+        }
+
+        return (updatedList, tableMap, changedCount)
     }
 
     private func loadLocked() -> [SandboxNetworkPolicy] {

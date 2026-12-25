@@ -28,6 +28,9 @@ public struct SandboxCommand: AsyncParsableCommand {
           limen sandbox quarantine agent-sbx-demo --dry-run --json
           limen sandbox network list --json
           limen sandbox net-policy set agent-sbx-demo --mode https-only --block-lan --dry-run --json
+          limen sandbox task --preset airgapped --dry-run --json -- uname -a
+          limen sandbox profile list --json
+          limen sandbox image list --json
           limen sandbox trace --limit 20 --json
           limen sandbox rm agent-sbx-demo --force -y --json
 
@@ -50,6 +53,13 @@ public struct SandboxCommand: AsyncParsableCommand {
             SandboxStopCommand.self,
             SandboxRemoveCommand.self,
             SandboxQuarantineCommand.self,
+            SandboxCopyCommand.self,
+            SandboxCommitCommand.self,
+            SandboxExportCommand.self,
+            SandboxTaskCommand.self,
+            SandboxImageCommand.self,
+            SandboxProfileCommand.self,
+            SandboxTrafficCommand.self,
             SandboxNetworkCommand.self,
             SandboxNetPolicyCommand.self,
             SandboxTraceCommand.self,
@@ -230,6 +240,12 @@ public struct SandboxRunCommand: AsyncParsableCommand {
         abstract: "Create and start (or dry-run preview) a policy-validated agent sandbox VM."
     )
 
+    @Option(name: .long, help: "Load a saved custom sandbox profile (<name>) as the starting configuration & PF policy.")
+    var profile: String?
+
+    @Option(name: .long, help: "Save the resulting configuration & PF policy as a reusable profile (<name>).")
+    var saveProfile: String?
+
     @Option(name: .long, help: "Security preset: airgapped, workspace-ro, workspace-rw, or custom.")
     var preset: SandboxPresetArg = .airgapped
 
@@ -341,15 +357,38 @@ public struct SandboxRunCommand: AsyncParsableCommand {
         let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? "agent-sbx-\(Int(Date().timeIntervalSince1970) % 1_000_000)"
 
-        var config = AgentSandboxConfig.fromPreset(
-            preset.modelValue,
-            name: resolvedName,
-            image: image,
-            workspacePath: workspace,
-            agentId: agent,
-            sessionId: session,
-            purpose: purpose
-        )
+        var config: AgentSandboxConfig
+        var loadedProfilePolicy: SandboxNetworkPolicy? = nil
+
+        if let profileName = profile?.trimmingCharacters(in: .whitespacesAndNewlines), !profileName.isEmpty {
+            guard let saved = SandboxProfileStore.shared.profile(named: profileName) else {
+                throw ValidationError("Saved sandbox profile '\(profileName)' not found. Run `limen sandbox profile list`.")
+            }
+            config = saved.config
+            config.name = resolvedName
+            if agent != "agent" { config.agentId = agent }
+            if !session.isEmpty { config.sessionId = session }
+            if !purpose.isEmpty { config.purpose = purpose }
+            if image != "alpine:latest" { config.image = image }
+            if let ws = workspace?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
+                config.mounts.removeAll { $0.containerPath == "/workspace" }
+                let ro = (config.preset != .workspaceRW)
+                config.mounts.insert(SandboxMount(hostPath: ws, containerPath: "/workspace", readOnly: ro), at: 0)
+                if config.workdir == "/" { config.workdir = "/workspace" }
+            }
+            loadedProfilePolicy = saved.networkPolicy
+            loadedProfilePolicy?.sandboxName = resolvedName
+        } else {
+            config = AgentSandboxConfig.fromPreset(
+                preset.modelValue,
+                name: resolvedName,
+                image: image,
+                workspacePath: workspace,
+                agentId: agent,
+                sessionId: session,
+                purpose: purpose
+            )
+        }
 
         if let cpus { config.cpus = cpus }
         if let memoryMb { config.memoryMB = memoryMb }
@@ -398,22 +437,32 @@ public struct SandboxRunCommand: AsyncParsableCommand {
             config.publishedSockets.append(SandboxSocketPublish(hostPath: parts[0], containerPath: parts[1]))
         }
 
-        var initialPolicy: SandboxNetworkPolicy? = nil
+        var initialPolicy: SandboxNetworkPolicy? = loadedProfilePolicy
         if egress != nil || blockLan || !allowEgress.isEmpty || !blockEgress.isEmpty {
-            var rules: [SandboxNetworkRule] = []
+            var pol = initialPolicy ?? SandboxNetworkPolicy(
+                sandboxName: resolvedName,
+                egressMode: .unrestricted,
+                blockPrivateLAN: false,
+                allowDNS: !config.disableDNS
+            )
+            if let egress { pol.egressMode = egress.modelValue }
+            if blockLan { pol.blockPrivateLAN = true }
             for spec in allowEgress {
-                rules.append(try SandboxNetworkRule.parseSpec(spec, action: .allow, direction: .egress).get())
+                pol.rules.append(try SandboxNetworkRule.parseSpec(spec, action: .allow, direction: .egress).get())
             }
             for spec in blockEgress {
-                rules.append(try SandboxNetworkRule.parseSpec(spec, action: .block, direction: .egress).get())
+                pol.rules.append(try SandboxNetworkRule.parseSpec(spec, action: .block, direction: .egress).get())
             }
-            initialPolicy = SandboxNetworkPolicy(
-                sandboxName: resolvedName,
-                egressMode: egress?.modelValue ?? .unrestricted,
-                blockPrivateLAN: blockLan,
-                allowDNS: !config.disableDNS,
-                rules: rules
-            ).resolvingHostTargets()
+            initialPolicy = pol.resolvingHostTargets()
+        } else if let pol = initialPolicy {
+            initialPolicy = pol.resolvingHostTargets()
+        }
+
+        if let saveName = saveProfile?.trimmingCharacters(in: .whitespacesAndNewlines), !saveName.isEmpty {
+            let prof = SavedSandboxProfile(name: saveName, summary: purpose, config: config, networkPolicy: initialPolicy)
+            if case .failure(let err) = SandboxProfileStore.shared.save(prof) {
+                throw ValidationError(err.localizedDescription)
+            }
         }
         if !capDrop.isEmpty { config.dropCapabilities = capDrop }
         if !capAdd.isEmpty { config.addCapabilities = capAdd }

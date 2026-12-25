@@ -91,6 +91,34 @@ public enum ContainmentActionResult: Sendable, Equatable {
     case failed(String)
 }
 
+public struct PFKernelAnchorStatus: Codable, Equatable, Sendable {
+    public let anchor: String
+    public let privilegeAvailable: Bool
+    public let isAnchorPopulated: Bool
+    public let loadedRules: [String]
+    public let tables: [String]
+    public let checkedAt: Date
+    public let detail: String
+
+    nonisolated public init(
+        anchor: String = FirewallContainmentService.pfAnchorName,
+        privilegeAvailable: Bool,
+        isAnchorPopulated: Bool,
+        loadedRules: [String],
+        tables: [String],
+        checkedAt: Date = Date(),
+        detail: String
+    ) {
+        self.anchor = anchor
+        self.privilegeAvailable = privilegeAvailable
+        self.isAnchorPopulated = isAnchorPopulated
+        self.loadedRules = loadedRules
+        self.tables = tables
+        self.checkedAt = checkedAt
+        self.detail = detail
+    }
+}
+
 // MARK: - Service
 
 public enum FirewallContainmentService {
@@ -165,6 +193,19 @@ public enum FirewallContainmentService {
             "# Limen Active Defense PF Anchor (\(pfAnchorName))",
         ]
 
+        let sortedPolicies = sandboxPolicies.sorted {
+            $0.sandboxName.localizedCaseInsensitiveCompare($1.sandboxName) == .orderedAscending
+        }
+
+        // PF requires `table <...>` definitions to appear before `pass` / `block` filter rules.
+        var emittedTables: Set<String> = []
+        for policy in sortedPolicies {
+            for def in policy.pfTableDefinitions() where !emittedTables.contains(def.name) {
+                emittedTables.insert(def.name)
+                lines.append("table <\(def.name)> persist { \(def.ips.joined(separator: ", ")) }")
+            }
+        }
+
         if lockdownEnabled {
             lines.append("pass quick on lo0 all")
             lines.append("pass out quick proto udp from any port = 68 to any port = 67")
@@ -195,11 +236,8 @@ public enum FirewallContainmentService {
             }
         }
 
-        let sortedPolicies = sandboxPolicies.sorted {
-            $0.sandboxName.localizedCaseInsensitiveCompare($1.sandboxName) == .orderedAscending
-        }
         for policy in sortedPolicies {
-            let rendered = policy.renderPFRules()
+            let rendered = policy.renderFilterRulesOnly()
             if !rendered.isEmpty {
                 lines.append(contentsOf: rendered)
             }
@@ -392,6 +430,215 @@ public enum FirewallContainmentService {
         return .failed(errStr.isEmpty ? "pfctl exited with status \(exitCode)." : errStr)
         #else
         return .failed("macOS PF containment is not available on this platform.")
+        #endif
+    }
+
+    // MARK: - Live Kernel PF Anchor Readback & Dynamic Table Hot-Reload
+
+    /// Reads the live kernel PF rules and table names loaded inside `com.apple/limen.defense`.
+    nonisolated public static func readKernelAnchorStatus(password: String? = nil) -> PFKernelAnchorStatus {
+        #if os(macOS)
+        let isRoot = (geteuid() == 0)
+        if !isRoot && password == nil && !hasCachedSudoTicket() {
+            return PFKernelAnchorStatus(
+                privilegeAvailable: false,
+                isAnchorPopulated: false,
+                loadedRules: [],
+                tables: [],
+                detail: "Reading /dev/pf requires sudo; authenticate once to verify live kernel PF rules."
+            )
+        }
+
+        let script = "/sbin/pfctl -a \(pfAnchorName) -sr 2>/dev/null; echo '__LIMEN_TABLES__'; /sbin/pfctl -a \(pfAnchorName) -s Tables 2>/dev/null || true"
+        let proc = Foundation.Process()
+        if isRoot {
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", script]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            if password != nil {
+                proc.arguments = ["-k", "-S", "-p", "", "/bin/sh", "-c", script]
+            } else {
+                proc.arguments = ["-n", "/bin/sh", "-c", script]
+            }
+        }
+
+        let stdinPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        guard (try? proc.run()) != nil else {
+            return PFKernelAnchorStatus(
+                privilegeAvailable: false,
+                isAnchorPopulated: false,
+                loadedRules: [],
+                tables: [],
+                detail: "Unable to invoke pfctl to inspect live kernel anchor."
+            )
+        }
+
+        if let pw = password, !isRoot {
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((pw + "\n").utf8))
+        }
+        try? stdinPipe.fileHandleForWriting.close()
+
+        let pid = proc.processIdentifier
+        let outFD = outPipe.fileHandleForReading.fileDescriptor
+        let errFD = errPipe.fileHandleForReading.fileDescriptor
+        _ = fcntl(outFD, F_SETFL, fcntl(outFD, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(errFD, F_SETFL, fcntl(errFD, F_GETFL) | O_NONBLOCK)
+
+        var outData = Data()
+        var errData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        var exitCode: Int32 = -1
+
+        func drain(_ fd: Int32, into dst: inout Data) {
+            while dst.count < 65_536 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    dst.append(contentsOf: buf[0..<min(n, 65_536 - dst.count)])
+                } else {
+                    break
+                }
+            }
+        }
+
+        for _ in 0..<200 {
+            drain(outFD, into: &outData)
+            drain(errFD, into: &errData)
+            var status: Int32 = 0
+            let rc = waitpid(pid, &status, WNOHANG)
+            if rc == pid {
+                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
+                break
+            } else if rc < 0 && errno == ECHILD {
+                break
+            }
+            usleep(10_000)
+        }
+        drain(outFD, into: &outData)
+        drain(errFD, into: &errData)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
+        let outStr = String(decoding: outData, as: UTF8.self)
+        let errStr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard exitCode == 0 || outStr.contains("__LIMEN_TABLES__") else {
+            return PFKernelAnchorStatus(
+                privilegeAvailable: false,
+                isAnchorPopulated: false,
+                loadedRules: [],
+                tables: [],
+                detail: errStr.isEmpty ? "pfctl readback failed." : errStr
+            )
+        }
+
+        let parts = outStr.components(separatedBy: "__LIMEN_TABLES__")
+        let ruleLines = (parts.first ?? "")
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let tableLines = (parts.count > 1 ? parts[1] : "")
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let populated = !ruleLines.isEmpty
+        return PFKernelAnchorStatus(
+            privilegeAvailable: true,
+            isAnchorPopulated: populated,
+            loadedRules: ruleLines,
+            tables: tableLines,
+            detail: populated
+                ? "Kernel PF anchor active (\(ruleLines.count) rule(s), \(tableLines.count) table(s))."
+                : "Kernel PF anchor is currently empty."
+        )
+        #else
+        return PFKernelAnchorStatus(
+            privilegeAvailable: false,
+            isAnchorPopulated: false,
+            loadedRules: [],
+            tables: [],
+            detail: "macOS PF is not available on this platform."
+        )
+        #endif
+    }
+
+    /// Hot-reloads resolved CDN/domain IPs into live kernel PF tables (`pfctl -T replace`) without flushing stateful sockets.
+    nonisolated public static func refreshKernelTables(
+        _ tables: [String: [String]],
+        password: String? = nil
+    ) -> ContainmentActionResult {
+        #if os(macOS)
+        guard !tables.isEmpty else {
+            return .success("No dynamic domain PF tables to refresh.")
+        }
+        let isRoot = (geteuid() == 0)
+        if !isRoot && password == nil && !hasCachedSudoTicket() {
+            return .requiresPassword
+        }
+
+        let tableRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9_]{1,31}$")
+        var cmds: [String] = []
+        for key in tables.keys.sorted() {
+            guard tableRegex?.firstMatch(in: key, range: NSRange(location: 0, length: key.utf16.count)) != nil else {
+                continue
+            }
+            let safeIPs = (tables[key] ?? []).compactMap { validateIPOrCIDR($0) }
+            guard !safeIPs.isEmpty else { continue }
+            cmds.append("/sbin/pfctl -a \(pfAnchorName) -t \(key) -T replace \(safeIPs.joined(separator: " ")) 2>/dev/null || true")
+        }
+        guard !cmds.isEmpty else {
+            return .success("No validated table IPs to update.")
+        }
+
+        let script = cmds.joined(separator: "; ")
+        let proc = Foundation.Process()
+        if isRoot {
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", script]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            proc.arguments = password != nil
+                ? ["-k", "-S", "-p", "", "/bin/sh", "-c", script]
+                : ["-n", "/bin/sh", "-c", script]
+        }
+        let stdinPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else {
+            return .failed("Failed to invoke pfctl table refresh.")
+        }
+        if let pw = password, !isRoot {
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((pw + "\n").utf8))
+        }
+        try? stdinPipe.fileHandleForWriting.close()
+
+        let pid = proc.processIdentifier
+        var status: Int32 = 0
+        var exitCode: Int32 = -1
+        for _ in 0..<200 {
+            let rc = waitpid(pid, &status, WNOHANG)
+            if rc == pid {
+                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
+                break
+            } else if rc < 0 && errno == ECHILD {
+                break
+            }
+            usleep(10_000)
+        }
+        if exitCode == 0 {
+            return .success("Refreshed \(cmds.count) dynamic PF domain table(s) in \(pfAnchorName).")
+        }
+        return password != nil ? .authFailed("Administrator authentication failed.") : .failed("pfctl table refresh failed.")
+        #else
+        return .failed("macOS PF is not available on this platform.")
         #endif
     }
 

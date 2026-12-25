@@ -12,7 +12,12 @@ import UniformTypeIdentifiers
 
 struct PacketAnalyzerView: View {
     @ObservedObject var store: PacketAnalyzerStore
-    @StateObject private var captureController = LiveCaptureController()
+    @ObservedObject private var captureController: LiveCaptureController
+
+    init(store: PacketAnalyzerStore) {
+        self.store = store
+        self.captureController = store.captureController
+    }
 
     @State private var subMode: SubMode = .inspector
     @State private var selectedPacketID: Int?

@@ -227,6 +227,15 @@ final class AgentSandboxTests: XCTestCase {
     }
 
     func testSandboxNetworkPolicyPFCompilationAndAntiSSRF() {
+        let ghRule = SandboxNetworkRule(
+            id: "ghrule01",
+            action: .allow,
+            direction: .egress,
+            target: "api.github.com",
+            resolvedIPs: ["140.82.112.6"],
+            port: 443,
+            proto: "tcp"
+        )
         let policy = SandboxNetworkPolicy(
             sandboxName: "agent-net-1",
             vmIPAddress: "192.168.64.9",
@@ -234,30 +243,39 @@ final class AgentSandboxTests: XCTestCase {
             egressMode: .httpsOnly,
             blockPrivateLAN: true,
             allowDNS: true,
+            autoQuarantineOnThreat: true,
             rules: [
                 SandboxNetworkRule(action: .block, direction: .egress, target: "any", port: 22, proto: "tcp"),
-                SandboxNetworkRule(action: .allow, direction: .egress, target: "api.github.com", resolvedIPs: ["140.82.112.6"], port: 443, proto: "tcp"),
+                ghRule,
             ]
         )
 
+        let tableName = ghRule.pfTableName(sandboxName: "agent-net-1")
         let pfLines = policy.renderPFRules()
+        XCTAssertEqual(pfLines.first, "table <\(tableName)> persist { 140.82.112.6 }")
         XCTAssertTrue(pfLines.contains("block drop quick proto tcp from 192.168.64.9 to any port = 22"))
         XCTAssertTrue(pfLines.contains("pass quick proto { tcp, udp } from 192.168.64.9 to 192.168.64.1 port = 53 keep state"))
         XCTAssertTrue(pfLines.contains("block drop quick from 192.168.64.9 to 10.0.0.0/8"))
         XCTAssertTrue(pfLines.contains("block drop quick from 192.168.64.9 to 192.168.0.0/16"))
-        XCTAssertTrue(pfLines.contains("pass quick proto tcp from 192.168.64.9 to 140.82.112.6 port = 443 keep state"))
+        XCTAssertTrue(pfLines.contains("pass quick proto tcp from 192.168.64.9 to <\(tableName)> port = 443 keep state"))
         XCTAssertTrue(pfLines.contains("pass quick proto tcp from 192.168.64.9 to any port = 443 keep state"))
         XCTAssertEqual(pfLines.last, "block drop quick from 192.168.64.9 to any")
 
-        // Verify combined anchor integration with host rules.
+        // Verify combined anchor emits `table <...>` BEFORE host `block`/`pass` rules (strict pf.conf ordering).
         let hostRule = FirewallBlockRule(kind: .blockIP, target: "198.51.100.42", proto: "any", reason: "test")
         let anchor = FirewallContainmentService.renderPFAnchorRules(
             rules: [hostRule],
             lockdownEnabled: false,
             sandboxPolicies: [policy]
         )
-        XCTAssertTrue(anchor.contains("block drop in quick from 198.51.100.42 to any"))
-        XCTAssertTrue(anchor.contains("from 192.168.64.9 to 140.82.112.6 port = 443"))
+        let tablePos = anchor.range(of: "table <\(tableName)>")?.lowerBound
+        let hostBlockPos = anchor.range(of: "block drop in quick from 198.51.100.42 to any")?.lowerBound
+        XCTAssertNotNil(tablePos)
+        XCTAssertNotNil(hostBlockPos)
+        if let t = tablePos, let b = hostBlockPos {
+            XCTAssertLessThan(t, b, "PF tables must appear before filter rules in anchor output.")
+        }
+        XCTAssertTrue(anchor.contains("from 192.168.64.9 to <\(tableName)> port = 443"))
 
         // Verify quarantine mode drops all inbound and outbound traffic.
         let quarantined = SandboxNetworkPolicy(
@@ -351,5 +369,161 @@ final class AgentSandboxTests: XCTestCase {
         XCTAssertTrue(args.contains("--dns-search"))
         XCTAssertTrue(args.contains("dev.local"))
         XCTAssertTrue(args.contains("--publish-socket"))
+    }
+
+    func testSavedSandboxProfileStoreCRUDAndValidation() throws {
+        let profURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("limen-profiles-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: profURL) }
+
+        let store = SandboxProfileStore(fileURL: profURL)
+        let cfg = AgentSandboxConfig.fromPreset(.workspaceRO, name: "py-rev", image: "python:3.12-slim")
+        let netPol = SandboxNetworkPolicy(sandboxName: "py-rev", egressMode: .allowlist, blockPrivateLAN: true)
+        let prof = SavedSandboxProfile(name: "Python Reviewer", summary: "Read-only PR audit", config: cfg, networkPolicy: netPol)
+
+        let saved = try store.save(prof).get()
+        XCTAssertEqual(saved.name, "python-reviewer")
+        XCTAssertEqual(store.loadAll().count, 1)
+        XCTAssertEqual(store.profile(named: "PYTHON REVIEWER")?.config.image, "python:3.12-slim")
+        XCTAssertEqual(store.profile(named: "python-reviewer")?.networkPolicy?.egressMode, .allowlist)
+
+        if case .success = store.save(SavedSandboxProfile(name: "../bad/name", config: cfg)) {
+            XCTFail("Expected invalid profile name to be rejected.")
+        }
+
+        XCTAssertTrue(store.delete(name: "python-reviewer"))
+        XCTAssertTrue(store.loadAll().isEmpty)
+    }
+
+    func testEphemeralTaskDryRunReceiptAndCopyGuardrails() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("limen-task-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let inputFile = tmpDir.appendingPathComponent("input.py")
+        try Data("print('ok')\n".utf8).write(to: inputFile)
+        let outputFile = tmpDir.appendingPathComponent("out.json")
+
+        let spec = SandboxEphemeralTaskSpec(
+            name: "task-sbx-1",
+            image: "python:3.12-slim",
+            preset: .airgapped,
+            command: ["python3", "/tmp/work/input.py"],
+            stageIn: [SandboxStageMapping(hostPath: inputFile.path, containerPath: "/tmp/work/input.py")],
+            stageOut: [SandboxStageMapping(hostPath: outputFile.path, containerPath: "/tmp/work/out.json")]
+        )
+
+        let receipt = try AppleContainerService.runEphemeralTask(spec, dryRun: true).get()
+        XCTAssertTrue(receipt.dryRun)
+        XCTAssertFalse(receipt.receiptSHA256.isEmpty)
+        XCTAssertFalse(receipt.commandPreview.contains("--mount"), "Ephemeral tasks must use zero live host bind mounts.")
+        XCTAssertEqual(receipt.stagedInPaths.count, 1)
+        XCTAssertEqual(receipt.stagedOutPaths.count, 1)
+
+        // Stage-in from ~/.ssh must be blocked.
+        let sshPath = (NSHomeDirectory() as NSString).appendingPathComponent(".ssh/id_ed25519")
+        let badInSpec = SandboxEphemeralTaskSpec(
+            command: ["cat", "/tmp/key"],
+            stageIn: [SandboxStageMapping(hostPath: sshPath, containerPath: "/tmp/key")]
+        )
+        if case .success = AppleContainerService.runEphemeralTask(badInSpec, dryRun: true) {
+            XCTFail("Expected ~/.ssh stage-in to be blocked by policy.")
+        }
+
+        // Stage-out into ~/Library/LaunchAgents must be blocked.
+        let launchAgentOut = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.evil.plist")
+        let badOutSpec = SandboxEphemeralTaskSpec(
+            command: ["true"],
+            stageOut: [SandboxStageMapping(hostPath: launchAgentOut, containerPath: "/tmp/evil.plist")]
+        )
+        if case .success = AppleContainerService.runEphemeralTask(badOutSpec, dryRun: true) {
+            XCTFail("Expected stage-out to ~/Library/LaunchAgents to be blocked by policy.")
+        }
+    }
+
+    func testParseOCIImagesJSON() {
+        let json = """
+        [
+          {
+            "reference": "alpine:latest",
+            "descriptor": {
+              "digest": "sha256:1111222233334444",
+              "size": 3407872,
+              "platform": { "architecture": "arm64", "os": "linux" }
+            }
+          }
+        ]
+        """
+        let images = AppleContainerImage.parseImagesJSON(Data(json.utf8))
+        XCTAssertEqual(images.count, 1)
+        XCTAssertEqual(images[0].reference, "alpine:latest")
+        XCTAssertEqual(images[0].architecture, "arm64")
+        XCTAssertEqual(images[0].sizeBytes, 3407872)
+    }
+
+    func testGlassBoxSandboxTrafficAttributionRuleLearningAndAutoQuarantine() {
+        let now = Date()
+        let vmIP = "192.168.64.5"
+
+        // Packet 1: Outbound TLS ClientHello to api.github.com with JA3
+        let tlsPacket = DissectedPacket(
+            number: 1,
+            timestamp: now,
+            relativeSeconds: 0.01,
+            source: vmIP,
+            destination: "140.82.113.6",
+            sourcePort: 51234,
+            destinationPort: 443,
+            topProtocol: "TLS",
+            capturedLength: 320,
+            wireLength: 320,
+            info: "Client Hello",
+            layers: [
+                ProtocolLayer(protocolId: "tcp", title: "TCP", span: ByteSpan(offset: 0, length: 20), fields: []),
+                ProtocolLayer(protocolId: "tls", title: "TLS", span: ByteSpan(offset: 20, length: 300), fields: [
+                    ProtocolField(key: "tls.handshake.extensions_server_name", label: "SNI", value: "api.github.com"),
+                    ProtocolField(key: "tls.handshake.ja3", label: "JA3", value: "771,4865-4866,0-23,29,0"),
+                ]),
+            ],
+            rawBytes: Data(repeating: 0, count: 64)
+        )
+
+        // Packet 2: Outbound connection to built-in offline Threat Intel malicious C2 test IP (198.51.100.66 or high-entropy DGA DNS query)
+        let dgaDNS = DissectedPacket(
+            number: 2,
+            timestamp: now.addingTimeInterval(0.05),
+            relativeSeconds: 0.05,
+            source: vmIP,
+            destination: "192.168.64.1",
+            sourcePort: 55111,
+            destinationPort: 53,
+            topProtocol: "DNS",
+            capturedLength: 140,
+            wireLength: 140,
+            info: "Standard query",
+            layers: [
+                ProtocolLayer(protocolId: "udp", title: "UDP", span: ByteSpan(offset: 0, length: 8), fields: []),
+                ProtocolLayer(protocolId: "dns", title: "DNS", span: ByteSpan(offset: 8, length: 132), fields: [
+                    ProtocolField(key: "dns.qry.name", label: "Query", value: "x9q8w7z6k5m4n3b2v1c0p9l8k7j6h5g4f3d2s1a0.evil-tunnel.xyz"),
+                    ProtocolField(key: "dns.qry.type", label: "Type", value: "TXT"),
+                ]),
+            ],
+            rawBytes: Data(repeating: 0, count: 64)
+        )
+
+        let summary = SandboxTrafficInspector.analyze(
+            packets: [tlsPacket, dgaDNS],
+            forVMIP: vmIP,
+            gatewayIP: "192.168.64.1"
+        )
+
+        XCTAssertEqual(summary.totalPackets, 2)
+        let ghDest = summary.destinations.first { $0.remoteIP == "140.82.113.6" }
+        XCTAssertEqual(ghDest?.hostname, "api.github.com")
+        XCTAssertEqual(ghDest?.suggestedRuleTarget, "api.github.com")
+        XCTAssertEqual(ghDest?.port, 443)
+        XCTAssertEqual(ghDest?.ja3, "771,4865-4866,0-23,29,0")
+        XCTAssertTrue(summary.shouldAutoQuarantine, "Expected DGA/DNS tunneling from sandbox VM to trigger auto-quarantine.")
     }
 }

@@ -131,8 +131,11 @@ public struct CapabilitiesCommand: AsyncParsableCommand {
                     "limen sandbox system status --json",
                     "limen sandbox presets --json",
                     "limen sandbox run --preset workspace-ro --workspace . --block-lan --dry-run --json",
+                    "limen sandbox task --preset airgapped --dry-run --json -- uname -a",
+                    "limen sandbox profile list --json",
+                    "limen sandbox image list --json",
                     "limen sandbox network list --json",
-                    "limen sandbox net-policy show --json",
+                    "limen sandbox net-policy verify --json",
                     "limen sandbox trace --limit 20 --json",
                 ]
             ),
