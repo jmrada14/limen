@@ -16,6 +16,19 @@ struct LimenApp: App {
     @StateObject private var aiAssistant = LimenAIAssistant()
     @Environment(\.openWindow) private var openWindow
 
+    private var menuBarSystemImage: String {
+        if desktopStore.isLockdownEnabled {
+            return "lock.shield.fill"
+        }
+        if !desktopStore.activeAnomalies.isEmpty || !desktopStore.threatIntelHits.isEmpty {
+            return "exclamationmark.shield.fill"
+        }
+        if desktopStore.privacyState?.cameraActive == true || desktopStore.privacyState?.microphoneActive == true {
+            return "eye.trianglebadge.exclamationmark"
+        }
+        return "shield.lefthalf.filled"
+    }
+
     var body: some Scene {
         WindowGroup("Limen", id: "desktop") {
             LimenDesktopView(store: desktopStore, packetStore: packetStore, aiAssistant: aiAssistant)
@@ -53,160 +66,20 @@ struct LimenApp: App {
         }
 
         MenuBarExtra {
-            MenuBarSummaryView(store: desktopStore) {
+            MenuBarHUDView(store: desktopStore) { targetSection in
+                if let targetSection {
+                    desktopStore.selectedSection = targetSection
+                }
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 openWindow(id: "desktop")
             }
         } label: {
-            Image(systemName: desktopStore.activeAnomalies.isEmpty ? "shield.lefthalf.filled" : "exclamationmark.shield.fill")
+            Image(systemName: menuBarSystemImage)
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView()
-        }
-    }
-}
-
-private struct MenuBarSummaryView: View {
-    @ObservedObject var store: LimenDesktopStore
-    let onOpenDesktop: () -> Void
-
-    private var scoreColor: Color {
-        switch store.defensiveScore {
-        case 85...100: return .green
-        case 60..<85: return .orange
-        default: return .red
-        }
-    }
-
-    private var topListeningPorts: [DetailedPort] {
-        Array(store.detailedPorts.filter { $0.state == .listening }.prefix(5))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header + Defensive Score
-            HStack {
-                Label("Limen", systemImage: "shield.lefthalf.filled")
-                    .font(.headline)
-                Spacer()
-                StatusPill(text: "SCORE \(store.defensiveScore)/100", color: scoreColor)
-            }
-
-            // Live Throughput + Anomalies Summary
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Throughput")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("↓ \(LimenCore.formatBytesPerSecond(store.networkStats?.bytesInPerSecond ?? 0))")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.cyan)
-                    Text("↑ \(LimenCore.formatBytesPerSecond(store.networkStats?.bytesOutPerSecond ?? 0))")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.indigo)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-
-                Button {
-                    store.selectedSection = .anomalies
-                    onOpenDesktop()
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Anomalies")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text("\(store.activeAnomalies.count)")
-                            .font(.system(size: 20, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(store.activeAnomalies.isEmpty ? .green : (store.highOrCriticalAnomalyCount > 0 ? .red : .orange))
-                        Text(store.activeAnomalies.isEmpty ? "All clear" : "Active alerts")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            Divider()
-
-            // Top Listening Ports
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("Listening Ports")
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(store.listeningPortCount) total")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-
-                if topListeningPorts.isEmpty {
-                    Text("No listening ports detected.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 2)
-                } else {
-                    ForEach(topListeningPorts) { port in
-                        Button {
-                            store.navigateToPort(portNumber: port.number)
-                            onOpenDesktop()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(":\(port.number)")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .fontWeight(.semibold)
-                                    .frame(width: 50, alignment: .leading)
-                                Text(port.processName ?? "unknown")
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                Spacer()
-                                if port.isLANExposed {
-                                    StatusPill(text: "LAN", color: .orange)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            Divider()
-
-            // Actions
-            HStack(spacing: 8) {
-                Button {
-                    onOpenDesktop()
-                } label: {
-                    Label("Open Limen Desktop", systemImage: "macwindow")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button("Quit") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .padding(12)
-        .frame(width: 280)
-        .onAppear {
-            store.startMonitoring()
         }
     }
 }
