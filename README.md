@@ -11,7 +11,7 @@ Built for both humans and AI agents: every capability is accessible through the 
 ```mermaid
 flowchart TD
     Core["LimenCore (macOS + Linux Swift library)<br/>libproc • NEON SIMD • Accelerate/vDSP • libpcap • SecCode • PF • kqueue"]
-    Core --> App["Limen Desktop (macOS SwiftUI + Menu Bar)<br/>10 Security Tabs • Live Capture • Agent Sandboxes • 8-Tool Apple FM Assistant"]
+    Core --> App["Limen Desktop (macOS SwiftUI + Menu Bar HUD)<br/>10 Security Tabs • Live Capture • Agent Sandboxes • 9-Tool Apple FM Assistant"]
     Core --> CLI["limen CLI v1.5.0 (macOS + Linux)<br/>TUIs • JSON / Compact Mode • Exit Codes"]
     CLI --> Skill[".agents/skills/limen<br/>Agent Skill & Reference Playbooks"]
 ```
@@ -20,8 +20,8 @@ flowchart TD
 
 ## Key Capabilities
 
-### 1. Native macOS Desktop Workbench (`⌘1`–`⌘0`) & Menu Bar Companion
-A responsive SwiftUI desktop app paired with a lightweight menu bar status popover (live score, RX/TX rates, active alerts):
+### 1. Native macOS Desktop Workbench (`⌘1`–`⌘0`) & Menu Bar Command HUD
+A responsive SwiftUI desktop app paired with a live menu bar security & sandbox HUD (defensive score, Mic/Camera/VPN privacy badges, RX/TX rates, 1-click PF Emergency Lockdown / Port Shield / IP Block with inline sudo auth, and running Agent Sandbox Start/Stop/Quarantine/TTL controls):
 
 | Shortcut | Section | Purpose |
 | :---: | :--- | :--- |
@@ -31,10 +31,10 @@ A responsive SwiftUI desktop app paired with a lightweight menu bar status popov
 | `⌘4` | **Ports & Processes** | Attack surface table (`LAN` vs `LOCAL`), clickable **Process Ancestry** lineage, `SecCode` trust, Mach-O entitlements, SHA-256 hash, **`Shield on LAN (PF)`**, **`Suspend (SIGSTOP)` / `Resume`**, and inline **NEON IOC Scan**. |
 | `⌘5` | **Wi-Fi Security** | Non-blocking CoreWLAN link telemetry (RSSI, noise, SNR, MCS, channel width), nearby AP scan, and RF channel congestion analysis. |
 | `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
-| `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **8 live read-only tools**, tool-call pills, and human-confirmed containment playbooks — zero telemetry leaves your Mac. |
+| `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **9 live read-only tools**, tool-call pills, and human-confirmed host + sandbox containment playbooks — zero telemetry leaves your Mac. |
 | `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
 | `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
-| `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets & **Saved Custom Profiles**, multi-port/socket publishing, `vmnet` network & **OCI Image Manager**, **Glass-Box Live Traffic Capture & 1-Click Rule Learning**, **Zero-Mount Ephemeral Task Runner & `cp` Staging**, live per-sandbox **PF Firewall Rules** (PF tables, CDN DNS refresh, kernel `-sr` verification, auto-quarantine), and traced `exec`. |
+| `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets, **Saved Profiles & `limen-sandbox.json` Project Specs**, **`--ttl` Auto-Expiring Leases**, multi-port/socket publishing, `vmnet` & **OCI Image Manager**, **Glass-Box Live Traffic Capture & 1-Click Rule Learning**, **Zero-Mount Task Runner & NEON-Gated `cp` Staging**, **Container Diff & Live Tailing Logs**, and per-sandbox **PF Firewall Rules**. |
 
 ### 2. Active Network & Process Containment
 - **Isolated PF Anchor (`com.apple/limen.defense`):** Enforces kernel firewall rules via `/sbin/pfctl -E` without ever modifying `/etc/pf.conf` or Apple's system anchors.
@@ -67,8 +67,9 @@ Powered locally by Apple's `FoundationModels` framework (`@Generable` `Tool` cal
 - **`inspect_host_security`** — Hardening checks, flagged persistence items, and baseline drift.
 - **`inspect_active_defense`** — PF rules, lockdown status, NIDS findings, IOC hits, FIM mutations, mic/camera state, and Unified Log alerts.
 - **`scan_process_iocs`** — Runs the ARM64 NEON IOC scanner and risky-entitlement check on demand.
-- **`inspect_sandboxes`** — Reports Apple Container runtime status, active agent sandboxes, network/preset policy, and recent trace events.
-- Surfaces human-confirmed **Recommended Actions** (`Block IP`, `Shield Port`, `Suspend`, `Scan IOCs`) right below the reply.
+- **`inspect_sandboxes`** — Reports Apple Container runtime status, active agent sandboxes, TTL leases, per-sandbox PF policies, kernel PF verification state, NEON stage-out gate status, and recent trace events.
+- **`inspect_sandbox_traffic`** — Analyzes Glass-Box captured packets for running sandbox VMs (DNS, TLS SNI, JA3, HTTP hosts, NIDS/IOC threat triggers) and proposes PF allow/block rules.
+- Surfaces human-confirmed **Recommended Actions** (`Block IP`, `Shield Port`, `Suspend`, `Scan IOCs`, `Quarantine Sandbox`, `Stop Sandbox`, `Allow/Block VM Endpoint`) right below the reply.
 
 ### 6. Native Apple Container Agent Sandboxes (`⌘0` & `limen sandbox`)
 Built on Apple's open-source [`apple/container`](https://github.com/apple/container) lightweight Linux VM runtime for Apple Silicon, with strict policy guardrails and end-to-end traceability:
@@ -77,7 +78,8 @@ Built on Apple's open-source [`apple/container`](https://github.com/apple/contai
 - **Provenance & Trace Ledger:** Stamps every VM with OCI labels (`com.limen.managed`, `com.limen.preset`, `com.limen.agent`, `com.limen.session`, `com.limen.config_sha256`) and logs all lifecycle actions, `exec` commands (exit code, duration, output preview), and PF quarantines to `~/Library/Application Support/Limen/sandbox-traces.jsonl`.
 - **Per-Sandbox PF Firewall Rules, Dynamic PF Tables & Kernel Verification:** Enforce fine-grained kernel rules per VM IP inside `com.apple/limen.defense` — switch between `unrestricted`, `https-only`, `allowlist`, and `quarantined`, toggle **Block Private LAN** (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`), compile hostname rules into hot-reloadable **PF tables (`<limen_r_...>`)** for rotating CDN IPs (`refresh-dns`), verify live loaded kernel rules (`pfctl -sr`), and enable **Auto-Quarantine on NIDS / IOC Hit**.
 - **Glass-Box Live Traffic Capture & 1-Click Rule Learning:** Auto-detects the `bridge*`/`vmenet*` interface for any running sandbox, captures `host <vmIP>` traffic live, extracts DNS, TLS SNI + JA3, and HTTP destinations, and lets you click **`+ Allow` / `+ Block`** straight from observed traffic.
-- **Zero-Mount Ephemeral Task Runner, `cp` Staging, Snapshots & Profiles:** Run untrusted jobs with zero host bind mounts (`limen sandbox task`) using guarded `container copy` stage-in/out (blocking `~/.ssh`, Keychains, `LaunchAgents`) and emitting a tamper-evident `receiptSHA256`; commit/export filesystem snapshots, manage local OCI images (`container image`), and save reusable custom profiles (`sandbox-profiles.json`).
+- **Zero-Mount Ephemeral Task Runner, NEON-Gated `cp` Staging, Directory Diff, Live Logs & Snapshots:** Run untrusted jobs with zero host bind mounts (`limen sandbox task`) using guarded `container copy` stage-in/out; every stage-out first extracts into a quarantine staging directory and runs Limen's **50 GB/s ARM64 NEON IOC & symlink gate** (with optional `--block-executables`) before touching the host filesystem, emitting a tamper-evident `receiptSHA256`. Inspect container files/hashes or diff against a host baseline (`limen sandbox diff`), stream live tailing stdio/VM boot logs (`limen sandbox logs`), commit/export snapshots, manage local OCI images (`container image`), and save reusable profiles (`sandbox-profiles.json`).
+- **Declarative Project Specs (`limen-sandbox.json`) & Auto-TTL Lease Reaper:** Version-control reproducible project sandboxes (`limen sandbox init`, `validate`, `up`, `down`, plus UI Import/Export/Launch Spec) with relative mount path resolution validated against Limen's mount guardrails, and attach `--ttl <duration>` leases (`limen sandbox reap` + automatic background desktop reaper) so forgotten agent VMs auto-expire and release their PF rules.
 - **Virtual Networks (`vmnet`) & Multi-Port Controls:** List, create (`--internal`, custom `--subnet`), and delete Apple `vmnet` networks; publish multiple `127.0.0.1` or LAN ports with quick dev presets (`8080→80`, `3000→3000`, `8000→8000`, `5173→5173`), Unix sockets (`--publish-socket`), and multi-DNS / search-domain controls.
 
 ---
@@ -131,7 +133,7 @@ xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destin
 
 ### Tests & Benchmarks
 ```bash
-# Run full suite (80 unit & integration tests)
+# Run full suite (83 unit & integration tests)
 swift test
 
 # Run Apple Silicon benchmarks (must run in Release mode)
@@ -206,7 +208,11 @@ limen defense freeze <pid> -y --json && limen defense resume <pid> --json
 # Native Apple Container agent sandboxes (controllable presets, traced exec & PF quarantine)
 limen sandbox system status --json
 limen sandbox presets --json
-limen sandbox run --preset airgapped --name agent-sbx-demo --dry-run --json
+limen sandbox init --preset workspace-ro --image python:3.12-slim --ttl 30m --egress allowlist --block-lan --allow pypi.org:443 --json
+limen sandbox validate --json
+limen sandbox up --dry-run --json
+limen sandbox reap --dry-run --json
+limen sandbox run --preset airgapped --ttl 30m --name agent-sbx-demo --dry-run --json
 limen sandbox run --preset workspace-ro --workspace . --block-lan --egress https-only --agent coder --session s1
 limen sandbox network list --json
 limen sandbox network create agent-isolated --internal --subnet 10.88.0.0/24 --json
@@ -288,6 +294,8 @@ limen/
 │   │       ├── AppleContainerService.swift     # Native Apple Container VM sandboxes & trace ledger
 │   │       ├── SandboxNetworkPolicyService.swift # Per-sandbox PF tables, rules & vmnet models
 │   │       ├── SandboxProfileStore.swift       # Saved reusable custom sandbox + PF profiles
+│   │       ├── SandboxProjectSpecService.swift # Declarative limen-sandbox.json specs & TTL reaper
+│   │       ├── SandboxStageAuditService.swift  # NEON stage-out malware/symlink gate & directory diff
 │   │       ├── SandboxTaskAndImageService.swift # Zero-mount ephemeral tasks, cp, commit & OCI images
 │   │       ├── SandboxTrafficInspector.swift   # Glass-Box traffic attribution, rule learner & auto-quarantine
 │   │       ├── CodeSignatureInspector.swift    # SecCode trust, path check, Mach-O entitlements
@@ -316,12 +324,13 @@ limen/
 │   ├── App/
 │   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
 │   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
-│   │   └── LimenAIAssistant.swift              # Apple FM session + 8 live tools + playbooks
+│   │   └── LimenAIAssistant.swift              # Apple FM session + 9 live tools + host/sandbox playbooks
 │   ├── Views/
 │   │   ├── Desktop/                            # Overview, Anomalies, Network, Surface, Wi-Fi,
 │   │   │                                       # Packet Analyzer, AI Assistant, Host Security,
 │   │   │                                       # Active Defense, Agent Sandboxes (⌘1–⌘0)
-│   │   └── *.swift                             # Menu bar popover & confirmation sheets
+│   │   ├── MenuBarHUDView.swift                # Menu bar security & sandbox command HUD
+│   │   └── *.swift                             # Confirmation sheets
 │   └── limenApp.swift
 ├── Sources/
 │   ├── LimenCLICore/
@@ -330,7 +339,7 @@ limen/
 │   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
 │   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
 │   └── LimenCLI/Main.swift
-└── Tests/LimenTests/                           # 80 tests (Agent Sandboxes, Active Defense, CLI,
+└── Tests/LimenTests/                           # 83 tests (Agent Sandboxes, Active Defense, CLI,
                                                 # Wireshark, Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 

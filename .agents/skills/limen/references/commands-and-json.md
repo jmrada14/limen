@@ -18,6 +18,7 @@
 | `~/Library/Application Support/Limen/sandbox-traces.jsonl` | Persistent NDJSON action & `exec` trace ledger for Apple Container agent sandboxes (`limen sandbox trace`). |
 | `~/Library/Application Support/Limen/sandbox-network-policies.json` | Saved per-sandbox PF firewall rules, egress modes, and Anti-SSRF LAN policies (`limen sandbox net-policy`). |
 | `~/Library/Application Support/Limen/sandbox-profiles.json` | Saved reusable custom Agent Sandbox profiles combining VM settings + PF firewall policies (`limen sandbox profile`). |
+| `./limen-sandbox.json` *(or `./.limen/sandbox.json`)* | Declarative repo-level Agent Sandbox specification (`limen sandbox init`, `validate`, `up`, `down`). |
 
 ## Command Groups
 
@@ -54,9 +55,15 @@
 - **`limen sandbox`** *(aliases: `sbx`, `container`)*:
   - `system <status|start|stop>`: Starts with `--enable-kernel-install` by default (pass `--no-kernel-install` to opt out).
   - `presets`: Lists `airgapped`, `workspace-ro`, `workspace-rw`, and `custom` isolation profiles.
-  - `run`: `--profile`, `--save-profile`, `--preset`, `--name`, `--image`, `--agent`, `--session`, `--purpose`, `--cpus`, `--memory-mb`, `--workspace`, `--mount <host:target[:ro|rw]>`, `--read-only`/`--writable-rootfs`, `--network <internal|default|name>`, `--no-dns`, `--dns`, `--dns-domain`, `--dns-search`, `--publish`, `--publish-socket`, `--egress <unrestricted|https-only|allowlist|quarantined>`, `--block-lan`, `--allow-egress`, `--block-egress`, `--cap-drop`, `--cap-add`, `--env`, `--workdir`, `--user`, `--rosetta`, `--ssh`, `--rm`, `--create-only`, `--dry-run`, `--json`, trailing init command.
-  - `task`: `--name`, `--image`, `--preset`, `--stage-in <host:/container>`, `--stage-out </container:host>`, `--workdir`, `--cpus`, `--memory-mb`, `--timeout`, `--env`, `--agent`, `--session`, `--dry-run`, `--json`, `-- <cmd...>`. Zero-mount ephemeral task runner returning a signed `receiptSHA256`.
-  - `cp` *(alias: `copy`)*: `<host-path> <sandbox>:/path` or `<sandbox>:/path <host-path>`, `--agent`, `--session`, `--json`.
+  - `init` *(alias: `spec-init`)*: `-o/--output <path>`, `--name`, `--summary`, `--preset`, `--image`, `--ttl <30m|2h>`, `--mount-workspace`, `--publish`, `--egress`, `--block-lan`, `--allow`, `--block`, `-f/--force`, `--json`. Generates a declarative `limen-sandbox.json`.
+  - `validate`: `-f/--file`, `--workspace`, `--ttl`, `--json`. Validates `limen-sandbox.json` against mount, port, PF, and TTL guardrails without starting a VM (exits `2` on invalid spec).
+  - `up`: `-f/--file`, `--name`, `--workspace`, `--ttl`, `--dry-run`, `--json`. Launches the declarative `limen-sandbox.json` sandbox, stages `stageIn` files, saves PF policy, and runs `postCreateCommand`.
+  - `down`: `-f/--file`, `--name`, `-y/--yes`, `--json`. Stops and removes the spec's sandbox and clears its PF policy.
+  - `reap`: `--dry-run`, `--json`. Finds and tears down Limen-managed sandboxes whose `--ttl` lease has expired.
+  - `run`: `--profile`, `--save-profile`, `--preset`, `--name`, `--image`, `--agent`, `--session`, `--purpose`, `--cpus`, `--memory-mb`, `--workspace`, `--mount <host:target[:ro|rw]>`, `--read-only`/`--writable-rootfs`, `--network <internal|default|name>`, `--no-dns`, `--dns`, `--dns-domain`, `--dns-search`, `--publish`, `--publish-socket`, `--egress <unrestricted|https-only|allowlist|quarantined>`, `--block-lan`, `--allow-egress`, `--block-egress`, `--cap-drop`, `--cap-add`, `--env`, `--workdir`, `--user`, `--rosetta`, `--ssh`, `--rm`, `--ttl <30m|2h|900s>`, `--create-only`, `--dry-run`, `--json`, trailing init command.
+  - `task`: `--name`, `--image`, `--preset`, `--stage-in <host:/container>`, `--stage-out </container:host>`, `--block-executables`, `--workdir`, `--cpus`, `--memory-mb`, `--timeout`, `--env`, `--agent`, `--session`, `--dry-run`, `--json`, `-- <cmd...>`. Zero-mount ephemeral task runner returning a signed `receiptSHA256` and `stageOutAudit`.
+  - `cp` *(alias: `copy`)*: `<host-path> <sandbox>:/path` or `<sandbox>:/path <host-path>`, `--block-executables`, `--allow-flagged`, `--agent`, `--session`, `--json`. Stage-out runs the 50 GB/s ARM64 NEON malware & symlink quarantine gate before writing to the host.
+  - `diff <name>`: `--path </container/dir>`, `--baseline <host-dir>`, `--max-entries <N>`, `--json`. Lists files/symlinks/executables + SHA-256 hashes inside a container path or diffs against a host baseline folder (`added`, `modified`, `deleted`, `unchanged`).
   - `commit <name> <image-ref>` & `export <name> -o <tar-path>`.
   - `image` *(aliases: `img`, `images`)*: `list|ls`, `pull <ref> [--platform <p>]`, `delete|rm <ref> [-f] -y`, `prune [-a]`.
   - `profile` *(aliases: `prof`, `profiles`)*: `list|ls`, `show <name>`, `save <name> [--preset ...] [--image ...] [--publish ...] [--egress ...] [--block-lan] [--allow ...] [--block ...]`, `delete|rm <name> -y`.
@@ -66,7 +73,7 @@
   - `list` *(alias: `ls`, default)*: `-a/--all`, `--managed-only`, `--no-stats`, `--json`.
   - `inspect <name>`: `--json`.
   - `exec <name> [--workdir] [--user] [--env] [--agent] [--session] [--timeout] [--json] -- <cmd...>`.
-  - `logs <name>`: `--tail <N>`, `--boot`, `--json`.
+  - `logs <name>`: `-n/--tail <N>`, `--grep <substr>`, `--follow-seconds <0-120>`, `--boot`, `--json`.
   - `stats [<name>]`: `--json`.
   - `start <name>`: `--json`.
   - `stop <name>`: `-t/--time <sec>`, `--json`.
