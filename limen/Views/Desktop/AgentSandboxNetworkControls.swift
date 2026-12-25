@@ -50,6 +50,29 @@ struct SandboxNetworkPolicyEditorCard: View {
         )
     }
 
+    private var enforcementBadge: (text: String, color: Color) {
+        let saved = store.sandboxPolicies[sandbox.id]
+        let applied = store.pfAppliedSandboxPolicies[sandbox.id]
+        if let saved {
+            if !policiesMatch(currentPolicy, saved) {
+                return ("UNSAVED CHANGES", .orange)
+            }
+            if let applied, policiesMatch(saved, applied) {
+                return ("ENFORCED IN PF", .green)
+            }
+            return saved.hasActiveRestrictions ? ("SAVED • NOT APPLIED", .yellow) : ("NO PF RULES", .secondary)
+        } else {
+            return currentPolicy.hasActiveRestrictions ? ("UNSAVED DRAFT", .orange) : ("NO PF RULES", .secondary)
+        }
+    }
+
+    private func policiesMatch(_ a: SandboxNetworkPolicy, _ b: SandboxNetworkPolicy) -> Bool {
+        a.egressMode == b.egressMode
+            && a.blockPrivateLAN == b.blockPrivateLAN
+            && a.allowDNS == b.allowDNS
+            && a.rules == b.rules
+    }
+
     var body: some View {
         SectionCard(
             title: "Network Firewall Rules (PF)",
@@ -65,6 +88,8 @@ struct SandboxNetworkPolicyEditorCard: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+
+                    StatusPill(text: enforcementBadge.text, color: enforcementBadge.color)
                 }
 
                 Text(draftMode.summary)
@@ -127,11 +152,13 @@ struct SandboxNetworkPolicyEditorCard: View {
                             TextField("Domain, IP, CIDR, or any", text: $newTarget)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(.caption, design: .monospaced))
+                                .onSubmit { addCustomRule() }
 
                             TextField("Port", text: $newPortText)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 62)
+                                .frame(width: 58)
                                 .font(.system(.caption, design: .monospaced))
+                                .onSubmit { addCustomRule() }
 
                             Picker("", selection: $newProto) {
                                 Text("tcp").tag("tcp")
@@ -139,7 +166,13 @@ struct SandboxNetworkPolicyEditorCard: View {
                                 Text("any").tag("any")
                             }
                             .labelsHidden()
-                            .frame(width: 62)
+                            .frame(width: 60)
+
+                            TextField("Note (opt)", text: $newNote)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 96)
+                                .font(.caption)
+                                .onSubmit { addCustomRule() }
 
                             Button {
                                 addCustomRule()
@@ -316,6 +349,179 @@ struct SandboxNetworkPolicyEditorCard: View {
         newTarget = ""
         newPortText = ""
         newNote = ""
+    }
+}
+
+// MARK: - Initial PF Policy Builder (Inside Create Sandbox)
+
+struct SandboxInitialPolicyEditor: View {
+    @Binding var egressMode: SandboxEgressMode
+    @Binding var blockPrivateLAN: Bool
+    @Binding var rules: [SandboxNetworkRule]
+    @Binding var applyOnLaunch: Bool
+
+    @State private var newAction: SandboxRuleAction = .allow
+    @State private var newDirection: SandboxRuleDirection = .egress
+    @State private var newTarget: String = ""
+    @State private var newPortText: String = ""
+    @State private var newProto: String = "tcp"
+    @State private var ruleError: String?
+
+    private var hasRestrictions: Bool {
+        egressMode != .unrestricted || blockPrivateLAN || !rules.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Picker("", selection: $egressMode) {
+                    Text("Open + Rules").tag(SandboxEgressMode.unrestricted)
+                    Text("HTTPS-Only").tag(SandboxEgressMode.httpsOnly)
+                    Text("Allowlist Only").tag(SandboxEgressMode.allowlist)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 300)
+
+                Toggle("Block Private LAN (Anti-SSRF)", isOn: $blockPrivateLAN)
+                    .controlSize(.small)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(SandboxNetworkRuleTemplate.builtIn) { tmpl in
+                        Button("+ \(tmpl.title)") {
+                            for r in tmpl.rules {
+                                if !rules.contains(where: {
+                                    $0.action == r.action && $0.direction == r.direction
+                                        && $0.target.lowercased() == r.target.lowercased()
+                                        && $0.port == r.port && $0.proto.lowercased() == r.proto.lowercased()
+                                }) {
+                                    var copy = r
+                                    copy.id = String(UUID().uuidString.prefix(8)).lowercased()
+                                    rules.append(copy)
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help(tmpl.subtitle)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Picker("", selection: $newAction) {
+                    ForEach(SandboxRuleAction.allCases) { act in
+                        Text(act.title).tag(act)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 72)
+
+                Picker("", selection: $newDirection) {
+                    ForEach(SandboxRuleDirection.allCases) { dir in
+                        Text(dir.title).tag(dir)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 90)
+
+                TextField("Domain, IP, CIDR, or any", text: $newTarget)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                    .onSubmit { addRule() }
+
+                TextField("Port", text: $newPortText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 58)
+                    .font(.system(.caption, design: .monospaced))
+                    .onSubmit { addRule() }
+
+                Picker("", selection: $newProto) {
+                    Text("tcp").tag("tcp")
+                    Text("udp").tag("udp")
+                    Text("any").tag("any")
+                }
+                .labelsHidden()
+                .frame(width: 60)
+
+                Button {
+                    addRule()
+                } label: {
+                    Label("Add", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if let ruleError {
+                Text(ruleError).font(.caption2).foregroundStyle(.red)
+            }
+
+            if !rules.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(rules) { rule in
+                        HStack(spacing: 6) {
+                            StatusPill(
+                                text: rule.action.rawValue.uppercased(),
+                                color: rule.action == .allow ? .green : .red
+                            )
+                            StatusPill(text: rule.direction.title.uppercased(), color: .secondary)
+                            Text(rule.displayTarget)
+                                .font(.system(.caption, design: .monospaced))
+                            if !rule.note.isEmpty {
+                                Text(rule.note).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                rules.removeAll { $0.id == rule.id }
+                            } label: {
+                                Image(systemName: "trash").foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+
+            if hasRestrictions {
+                Toggle("Apply PF firewall rules automatically after launch (prompts sudo if needed)", isOn: $applyOnLaunch)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func addRule() {
+        ruleError = nil
+        let targetText = newTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTarget = targetText.isEmpty ? "any" : targetText
+        var portVal: UInt16? = nil
+        let trimmedPort = newPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPort.isEmpty {
+            guard let p = UInt16(trimmedPort), p > 0 else {
+                ruleError = "Port must be between 1 and 65535."
+                return
+            }
+            portVal = p
+        }
+        let candidate = SandboxNetworkRule(
+            action: newAction,
+            direction: newDirection,
+            target: effectiveTarget,
+            port: portVal,
+            proto: newProto
+        )
+        if case .failure(let err) = SandboxNetworkPolicy.validateRule(candidate) {
+            ruleError = err.localizedDescription
+            return
+        }
+        rules.append(candidate)
+        newTarget = ""
+        newPortText = ""
     }
 }
 

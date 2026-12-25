@@ -24,38 +24,9 @@ struct AgentSandboxesView: View {
     @State private var logsText = ""
     @State private var showBootLog = false
     @State private var actionFeedback: String?
-
-    // Creator Form State
-    @State private var draftPreset: SandboxSecurityPreset = .workspaceRO
-    @State private var draftName: String = AgentSandboxesView.generateName()
-    @State private var draftImage: String = "alpine:latest"
-    @State private var draftAgentId: String = "agent"
-    @State private var draftSessionId: String = ""
-    @State private var draftPurpose: String = ""
-    @State private var draftCPUs: Int = 2
-    @State private var draftMemoryMB: Int = 2048
-    @State private var draftReadOnlyRootFS: Bool = true
-    @State private var draftTmpfsEnabled: Bool = true
-    @State private var draftNetworkMode: SandboxNetworkMode = .internalOnly
-    @State private var draftCustomNetwork: String = ""
-    @State private var draftDisableDNS: Bool = true
-    @State private var draftDNSServersText: String = "1.1.1.1"
-    @State private var draftDNSDomain: String = ""
-    @State private var draftDNSSearchText: String = ""
-    @State private var draftDropAllCaps: Bool = true
-    @State private var draftDropRiskyCaps: Bool = true
-    @State private var draftInitProcess: Bool = true
-    @State private var draftRosetta: Bool = false
-    @State private var draftForwardSSH: Bool = false
-    @State private var draftAutoRemove: Bool = false
-    @State private var draftWorkdir: String = "/workspace"
-    @State private var draftMounts: [SandboxMount] = []
-    @State private var draftPorts: [SandboxPortPublish] = []
-    @State private var draftInitialEgressMode: SandboxEgressMode = .unrestricted
-    @State private var draftInitialBlockLAN: Bool = true
-    @State private var draftInitialRules: [SandboxNetworkRule] = []
-    @State private var draftEnvLines: String = ""
     @State private var draftError: String?
+    @State private var newSocketHostPath: String = ""
+    @State private var newSocketContainerPath: String = ""
 
     // Trace Ledger Filter State
     @State private var traceSearch = ""
@@ -113,47 +84,52 @@ struct AgentSandboxesView: View {
         }
     }
 
+    private var draft: SandboxCreatorDraft { store.sandboxDraft }
+
     private var draftConfig: AgentSandboxConfig {
+        let d = store.sandboxDraft
         var cfg = AgentSandboxConfig(
-            name: draftName.trimmingCharacters(in: .whitespacesAndNewlines),
-            image: draftImage.trimmingCharacters(in: .whitespacesAndNewlines),
-            preset: draftPreset,
-            agentId: draftAgentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "agent" : draftAgentId.trimmingCharacters(in: .whitespacesAndNewlines),
-            sessionId: draftSessionId.trimmingCharacters(in: .whitespacesAndNewlines),
-            purpose: draftPurpose.trimmingCharacters(in: .whitespacesAndNewlines),
-            cpus: draftCPUs,
-            memoryMB: draftMemoryMB,
-            readOnlyRootFS: draftReadOnlyRootFS,
-            tmpfsPaths: draftTmpfsEnabled ? (draftReadOnlyRootFS ? ["/tmp", "/run"] : ["/tmp"]) : [],
-            mounts: draftMounts,
-            networkMode: draftNetworkMode,
-            customNetworkName: draftCustomNetwork,
-            disableDNS: draftDisableDNS,
-            dnsServers: draftDisableDNS ? [] : parsedCSVTokens(draftDNSServersText),
-            dnsDomain: draftDisableDNS ? "" : draftDNSDomain.trimmingCharacters(in: .whitespacesAndNewlines),
-            dnsSearchDomains: draftDisableDNS ? [] : parsedCSVTokens(draftDNSSearchText),
-            publishedPorts: draftPorts,
-            dropCapabilities: draftDropAllCaps ? ["ALL"] : (draftDropRiskyCaps ? ["CAP_NET_RAW", "CAP_SYS_ADMIN"] : []),
+            name: d.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            image: d.image.trimmingCharacters(in: .whitespacesAndNewlines),
+            preset: d.preset,
+            agentId: d.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "agent" : d.agentId.trimmingCharacters(in: .whitespacesAndNewlines),
+            sessionId: d.sessionId.trimmingCharacters(in: .whitespacesAndNewlines),
+            purpose: d.purpose.trimmingCharacters(in: .whitespacesAndNewlines),
+            cpus: d.cpus,
+            memoryMB: d.memoryMB,
+            readOnlyRootFS: d.readOnlyRootFS,
+            tmpfsPaths: d.tmpfsEnabled ? (d.readOnlyRootFS ? ["/tmp", "/run"] : ["/tmp"]) : [],
+            mounts: d.mounts,
+            networkMode: d.networkMode,
+            customNetworkName: d.customNetwork,
+            disableDNS: d.disableDNS,
+            dnsServers: d.disableDNS ? [] : parsedCSVTokens(d.dnsServersText),
+            dnsDomain: d.disableDNS ? "" : d.dnsDomain.trimmingCharacters(in: .whitespacesAndNewlines),
+            dnsSearchDomains: d.disableDNS ? [] : parsedCSVTokens(d.dnsSearchText),
+            publishedPorts: d.ports,
+            publishedSockets: d.sockets,
+            dropCapabilities: d.dropAllCaps ? ["ALL"] : (d.dropRiskyCaps ? ["CAP_NET_RAW", "CAP_SYS_ADMIN"] : []),
             environment: parsedDraftEnv(),
-            workdir: draftWorkdir,
-            initProcess: draftInitProcess,
-            rosetta: draftRosetta,
-            forwardSSHAgent: draftForwardSSH,
-            autoRemove: draftAutoRemove
+            workdir: d.workdir,
+            initProcess: d.initProcess,
+            rosetta: d.rosetta,
+            forwardSSHAgent: d.forwardSSH,
+            autoRemove: d.autoRemove
         )
         if cfg.workdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            cfg.workdir = draftMounts.first?.containerPath ?? "/"
+            cfg.workdir = d.mounts.first?.containerPath ?? "/"
         }
         return cfg
     }
 
     private var draftInitialPolicy: SandboxNetworkPolicy? {
+        let d = store.sandboxDraft
         let pol = SandboxNetworkPolicy(
-            sandboxName: draftName.trimmingCharacters(in: .whitespacesAndNewlines),
-            egressMode: draftInitialEgressMode,
-            blockPrivateLAN: draftInitialBlockLAN,
-            allowDNS: !draftDisableDNS,
-            rules: draftInitialRules
+            sandboxName: d.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            egressMode: d.initialEgressMode,
+            blockPrivateLAN: d.initialBlockLAN,
+            allowDNS: !d.disableDNS,
+            rules: d.initialRules
         )
         return pol.hasActiveRestrictions ? pol : nil
     }
@@ -166,7 +142,7 @@ struct AgentSandboxesView: View {
 
     private func parsedDraftEnv() -> [String: String] {
         var map: [String: String] = [:]
-        for line in draftEnvLines.split(whereSeparator: \.isNewline) {
+        for line in store.sandboxDraft.envLines.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "=") else { continue }
             let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
@@ -261,7 +237,6 @@ struct AgentSandboxesView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task {
             await store.refreshSandboxes()
-            applyPreset(.workspaceRO)
         }
     }
 
@@ -522,6 +497,16 @@ struct AgentSandboxesView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(store.isPerformingSandboxAction)
+                    } else {
+                        Button {
+                            Task { actionFeedback = await store.startAgentSandbox(name: s.id) }
+                        } label: {
+                            Label("Start", systemImage: "play.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isPerformingSandboxAction)
                     }
 
                     Button(role: .destructive) {
@@ -716,7 +701,7 @@ struct AgentSandboxesView: View {
                                             .font(.subheadline)
                                             .fontWeight(.semibold)
                                         Spacer()
-                                        if draftPreset == preset {
+                                        if draft.preset == preset {
                                             Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
                                         }
                                     }
@@ -728,12 +713,12 @@ struct AgentSandboxesView: View {
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
-                                    draftPreset == preset ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04),
+                                    draft.preset == preset ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(draftPreset == preset ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+                                        .strokeBorder(draft.preset == preset ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -746,8 +731,8 @@ struct AgentSandboxesView: View {
                         GridRow {
                             Text("Sandbox Name").font(.caption).foregroundStyle(.secondary)
                             HStack {
-                                TextField("agent-sbx-...", text: $draftName).textFieldStyle(.roundedBorder)
-                                Button("Auto") { draftName = Self.generateName() }
+                                TextField("agent-sbx-...", text: $store.sandboxDraft.name).textFieldStyle(.roundedBorder)
+                                Button("Auto") { store.sandboxDraft.name = SandboxCreatorDraft.generateName() }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
@@ -755,10 +740,10 @@ struct AgentSandboxesView: View {
                         GridRow {
                             Text("Image").font(.caption).foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 6) {
-                                TextField("alpine:latest", text: $draftImage).textFieldStyle(.roundedBorder)
+                                TextField("alpine:latest", text: $store.sandboxDraft.image).textFieldStyle(.roundedBorder)
                                 HStack(spacing: 6) {
                                     ForEach(Self.quickImages, id: \.self) { img in
-                                        Button(img) { draftImage = img }
+                                        Button(img) { store.sandboxDraft.image = img }
                                             .buttonStyle(.bordered)
                                             .controlSize(.mini)
                                     }
@@ -768,19 +753,19 @@ struct AgentSandboxesView: View {
                         GridRow {
                             Text("Agent / Session").font(.caption).foregroundStyle(.secondary)
                             HStack {
-                                TextField("Agent ID", text: $draftAgentId).textFieldStyle(.roundedBorder)
-                                TextField("Session ID (optional)", text: $draftSessionId).textFieldStyle(.roundedBorder)
+                                TextField("Agent ID", text: $store.sandboxDraft.agentId).textFieldStyle(.roundedBorder)
+                                TextField("Session ID (optional)", text: $store.sandboxDraft.sessionId).textFieldStyle(.roundedBorder)
                             }
                         }
                         GridRow {
                             Text("Purpose").font(.caption).foregroundStyle(.secondary)
-                            TextField("e.g. Run untrusted test suite or parse PDF", text: $draftPurpose).textFieldStyle(.roundedBorder)
+                            TextField("e.g. Run untrusted test suite or parse PDF", text: $store.sandboxDraft.purpose).textFieldStyle(.roundedBorder)
                         }
                         GridRow {
                             Text("vCPUs / Memory").font(.caption).foregroundStyle(.secondary)
                             HStack(spacing: 16) {
-                                Stepper("\(draftCPUs) vCPU", value: $draftCPUs, in: 1...32)
-                                Picker("RAM", selection: $draftMemoryMB) {
+                                Stepper("\(store.sandboxDraft.cpus) vCPU", value: $store.sandboxDraft.cpus, in: 1...32)
+                                Picker("RAM", selection: $store.sandboxDraft.memoryMB) {
                                     ForEach(Self.memoryChoices, id: \.self) { mb in
                                         Text(mb >= 1024 ? "\(mb / 1024) GB" : "\(mb) MB").tag(mb)
                                     }
@@ -790,17 +775,17 @@ struct AgentSandboxesView: View {
                         }
                     }
                     HStack(spacing: 18) {
-                        Toggle("PID 1 --init", isOn: $draftInitProcess)
-                        Toggle("Rosetta (x86_64)", isOn: $draftRosetta)
-                        Toggle("Auto-remove (--rm)", isOn: $draftAutoRemove)
+                        Toggle("PID 1 --init", isOn: $store.sandboxDraft.initProcess)
+                        Toggle("Rosetta (x86_64)", isOn: $store.sandboxDraft.rosetta)
+                        Toggle("Auto-remove (--rm)", isOn: $store.sandboxDraft.autoRemove)
                     }
                     .controlSize(.small)
                 }
 
                 SectionCard(title: "3. Filesystem & Mount Guardrails", subtitle: "Blocks /, /etc, ~, ~/.ssh, Keychains, ~/.aws, ~/.gnupg, ~/.kube & Limen data") {
                     HStack(spacing: 18) {
-                        Toggle("Read-Only RootFS", isOn: $draftReadOnlyRootFS)
-                        Toggle("Writable /tmp tmpfs", isOn: $draftTmpfsEnabled)
+                        Toggle("Read-Only RootFS", isOn: $store.sandboxDraft.readOnlyRootFS)
+                        Toggle("Writable /tmp tmpfs", isOn: $store.sandboxDraft.tmpfsEnabled)
                         Spacer()
                         Button {
                             chooseWorkspaceFolder()
@@ -812,7 +797,7 @@ struct AgentSandboxesView: View {
                     }
                     .controlSize(.small)
 
-                    ForEach($draftMounts) { $mount in
+                    ForEach($store.sandboxDraft.mounts) { $mount in
                         HStack(spacing: 8) {
                             Text(mount.hostPath)
                                 .font(.system(.caption, design: .monospaced))
@@ -824,7 +809,7 @@ struct AgentSandboxesView: View {
                                 .frame(width: 140)
                             Toggle("RO", isOn: $mount.readOnly).controlSize(.small)
                             Button {
-                                draftMounts.removeAll { $0.id == mount.id }
+                                store.sandboxDraft.mounts.removeAll { $0.id == mount.id }
                             } label: {
                                 Image(systemName: "trash").foregroundStyle(.red)
                             }
@@ -839,21 +824,21 @@ struct AgentSandboxesView: View {
                             Text("Network").font(.caption).foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Picker("", selection: $draftNetworkMode) {
+                                    Picker("", selection: $store.sandboxDraft.networkMode) {
                                         ForEach(SandboxNetworkMode.allCases) { mode in
                                             Text(mode.title).tag(mode)
                                         }
                                     }
                                     .labelsHidden()
                                     .frame(width: 260)
-                                    if draftNetworkMode == .custom {
-                                        TextField("Network name", text: $draftCustomNetwork).textFieldStyle(.roundedBorder)
+                                    if store.sandboxDraft.networkMode == .custom {
+                                        TextField("Network name", text: $store.sandboxDraft.customNetwork).textFieldStyle(.roundedBorder)
                                     }
                                 }
-                                if draftNetworkMode == .custom && !store.containerNetworks.isEmpty {
+                                if store.sandboxDraft.networkMode == .custom && !store.containerNetworks.isEmpty {
                                     HStack(spacing: 6) {
                                         ForEach(store.containerNetworks) { net in
-                                            Button(net.id) { draftCustomNetwork = net.id }
+                                            Button(net.id) { store.sandboxDraft.customNetwork = net.id }
                                                 .buttonStyle(.bordered)
                                                 .controlSize(.mini)
                                         }
@@ -865,36 +850,36 @@ struct AgentSandboxesView: View {
                             Text("DNS").font(.caption).foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
-                                    Toggle("Disable DNS (--no-dns)", isOn: $draftDisableDNS).controlSize(.small)
+                                    Toggle("Disable DNS (--no-dns)", isOn: $store.sandboxDraft.disableDNS).controlSize(.small)
                                     Spacer()
                                     Button("Cloudflare") {
-                                        draftDisableDNS = false
-                                        draftDNSServersText = "1.1.1.1, 1.0.0.1"
+                                        store.sandboxDraft.disableDNS = false
+                                        store.sandboxDraft.dnsServersText = "1.1.1.1, 1.0.0.1"
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                     Button("Quad9") {
-                                        draftDisableDNS = false
-                                        draftDNSServersText = "9.9.9.9"
+                                        store.sandboxDraft.disableDNS = false
+                                        store.sandboxDraft.dnsServersText = "9.9.9.9"
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                     Button("System") {
-                                        draftDisableDNS = false
-                                        draftDNSServersText = ""
+                                        store.sandboxDraft.disableDNS = false
+                                        store.sandboxDraft.dnsServersText = ""
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                 }
-                                if !draftDisableDNS {
+                                if !store.sandboxDraft.disableDNS {
                                     HStack(spacing: 8) {
-                                        TextField("DNS IPs (comma-separated)", text: $draftDNSServersText)
+                                        TextField("DNS IPs (comma-separated)", text: $store.sandboxDraft.dnsServersText)
                                             .textFieldStyle(.roundedBorder)
                                             .font(.system(.caption, design: .monospaced))
-                                        TextField("DNS domain (optional)", text: $draftDNSDomain)
+                                        TextField("DNS domain (optional)", text: $store.sandboxDraft.dnsDomain)
                                             .textFieldStyle(.roundedBorder)
                                             .frame(width: 170)
-                                        TextField("Search domains", text: $draftDNSSearchText)
+                                        TextField("Search domains", text: $store.sandboxDraft.dnsSearchText)
                                             .textFieldStyle(.roundedBorder)
                                             .frame(width: 160)
                                     }
@@ -920,7 +905,7 @@ struct AgentSandboxesView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                 }
-                                ForEach($draftPorts) { $pub in
+                                ForEach($store.sandboxDraft.ports) { $pub in
                                     HStack(spacing: 6) {
                                         Picker("", selection: $pub.hostAddress) {
                                             Text("127.0.0.1 (Local)").tag("127.0.0.1")
@@ -951,7 +936,47 @@ struct AgentSandboxesView: View {
                                         }
 
                                         Button {
-                                            draftPorts.removeAll { $0.id == pub.id }
+                                            store.sandboxDraft.ports.removeAll { $0.id == pub.id }
+                                        } label: {
+                                            Image(systemName: "trash").foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+                            }
+                        }
+                        GridRow {
+                            Text("Unix Sockets").font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    TextField("Host socket path (e.g. /tmp/app.sock)", text: $newSocketHostPath)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text("→").foregroundStyle(.secondary)
+                                    TextField("Container path (e.g. /run/app.sock)", text: $newSocketContainerPath)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(width: 190)
+                                    Button {
+                                        let h = newSocketHostPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let c = newSocketContainerPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !h.isEmpty, !c.isEmpty else { return }
+                                        store.sandboxDraft.sockets.append(SandboxSocketPublish(hostPath: h, containerPath: c))
+                                        newSocketHostPath = ""
+                                        newSocketContainerPath = ""
+                                    } label: {
+                                        Label("Add", systemImage: "plus")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                ForEach(store.sandboxDraft.sockets) { sock in
+                                    HStack(spacing: 6) {
+                                        Text("\(sock.hostPath) → \(sock.containerPath)")
+                                            .font(.system(.caption, design: .monospaced))
+                                        Spacer()
+                                        Button {
+                                            store.sandboxDraft.sockets.removeAll { $0.id == sock.id }
                                         } label: {
                                             Image(systemName: "trash").foregroundStyle(.red)
                                         }
@@ -962,59 +987,27 @@ struct AgentSandboxesView: View {
                         }
                         GridRow {
                             Text("Initial PF Policy").font(.caption).foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 10) {
-                                    Picker("", selection: $draftInitialEgressMode) {
-                                        Text("Open + Rules").tag(SandboxEgressMode.unrestricted)
-                                        Text("HTTPS-Only").tag(SandboxEgressMode.httpsOnly)
-                                        Text("Allowlist Only").tag(SandboxEgressMode.allowlist)
-                                    }
-                                    .pickerStyle(.segmented)
-                                    .labelsHidden()
-                                    .frame(width: 300)
-
-                                    Toggle("Block Private LAN (Anti-SSRF)", isOn: $draftInitialBlockLAN)
-                                        .controlSize(.small)
-                                }
-                                HStack(spacing: 6) {
-                                    ForEach(SandboxNetworkRuleTemplate.builtIn.prefix(4)) { tmpl in
-                                        Button("+ \(tmpl.title)") {
-                                            for r in tmpl.rules {
-                                                if !draftInitialRules.contains(where: { $0.target == r.target && $0.port == r.port && $0.action == r.action }) {
-                                                    var copy = r
-                                                    copy.id = String(UUID().uuidString.prefix(8)).lowercased()
-                                                    draftInitialRules.append(copy)
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                    }
-                                    if !draftInitialRules.isEmpty {
-                                        Button("Clear (\(draftInitialRules.count))") {
-                                            draftInitialRules.removeAll()
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .font(.caption2)
-                                        .foregroundStyle(.red)
-                                    }
-                                }
-                            }
+                            SandboxInitialPolicyEditor(
+                                egressMode: $store.sandboxDraft.initialEgressMode,
+                                blockPrivateLAN: $store.sandboxDraft.initialBlockLAN,
+                                rules: $store.sandboxDraft.initialRules,
+                                applyOnLaunch: $store.sandboxDraft.applyPFOnLaunch
+                            )
                         }
                         GridRow {
                             Text("Capabilities").font(.caption).foregroundStyle(.secondary)
                             HStack(spacing: 16) {
-                                Toggle("Drop ALL", isOn: $draftDropAllCaps)
-                                if !draftDropAllCaps {
-                                    Toggle("Drop NET_RAW & SYS_ADMIN", isOn: $draftDropRiskyCaps)
+                                Toggle("Drop ALL", isOn: $store.sandboxDraft.dropAllCaps)
+                                if !store.sandboxDraft.dropAllCaps {
+                                    Toggle("Drop NET_RAW & SYS_ADMIN", isOn: $store.sandboxDraft.dropRiskyCaps)
                                 }
-                                Toggle("Forward SSH Agent", isOn: $draftForwardSSH)
+                                Toggle("Forward SSH Agent", isOn: $store.sandboxDraft.forwardSSH)
                             }
                             .controlSize(.small)
                         }
                         GridRow {
                             Text("Env (KEY=VAL)").font(.caption).foregroundStyle(.secondary)
-                            TextEditor(text: $draftEnvLines)
+                            TextEditor(text: $store.sandboxDraft.envLines)
                                 .font(.system(size: 11, design: .monospaced))
                                 .frame(height: 54)
                                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12)))
@@ -1165,20 +1158,20 @@ struct AgentSandboxesView: View {
     // MARK: - Actions
 
     private func applyPreset(_ preset: SandboxSecurityPreset) {
-        draftPreset = preset
-        let cfg = AgentSandboxConfig.fromPreset(preset, name: draftName, image: draftImage, agentId: draftAgentId)
-        draftCPUs = cfg.cpus
-        draftMemoryMB = cfg.memoryMB
-        draftReadOnlyRootFS = cfg.readOnlyRootFS
-        draftTmpfsEnabled = !cfg.tmpfsPaths.isEmpty
-        draftNetworkMode = cfg.networkMode
-        draftDisableDNS = cfg.disableDNS
-        draftDropAllCaps = cfg.dropCapabilities.contains("ALL")
-        draftDropRiskyCaps = !cfg.dropCapabilities.isEmpty
-        draftInitProcess = cfg.initProcess
-        draftForwardSSH = cfg.forwardSSHAgent
+        store.sandboxDraft.preset = preset
+        let cfg = AgentSandboxConfig.fromPreset(preset, name: store.sandboxDraft.name, image: store.sandboxDraft.image, agentId: store.sandboxDraft.agentId)
+        store.sandboxDraft.cpus = cfg.cpus
+        store.sandboxDraft.memoryMB = cfg.memoryMB
+        store.sandboxDraft.readOnlyRootFS = cfg.readOnlyRootFS
+        store.sandboxDraft.tmpfsEnabled = !cfg.tmpfsPaths.isEmpty
+        store.sandboxDraft.networkMode = cfg.networkMode
+        store.sandboxDraft.disableDNS = cfg.disableDNS
+        store.sandboxDraft.dropAllCaps = cfg.dropCapabilities.contains("ALL")
+        store.sandboxDraft.dropRiskyCaps = !cfg.dropCapabilities.isEmpty
+        store.sandboxDraft.initProcess = cfg.initProcess
+        store.sandboxDraft.forwardSSH = cfg.forwardSSHAgent
         if preset == .airgapped {
-            draftMounts = []
+            store.sandboxDraft.mounts = []
         }
     }
 
@@ -1189,8 +1182,8 @@ struct AgentSandboxesView: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "Mount Folder"
         if panel.runModal() == .OK, let url = panel.url {
-            let readOnly = (draftPreset != .workspaceRW)
-            draftMounts.append(SandboxMount(hostPath: url.path, containerPath: "/workspace", readOnly: readOnly))
+            let readOnly = (store.sandboxDraft.preset != .workspaceRW)
+            store.sandboxDraft.mounts.append(SandboxMount(hostPath: url.path, containerPath: "/workspace", readOnly: readOnly))
         }
     }
 
@@ -1198,17 +1191,19 @@ struct AgentSandboxesView: View {
         draftError = nil
         let cfg = draftConfig
         let initialPolicy = draftInitialPolicy
+        let applyPFOnLaunch = store.sandboxDraft.applyPFOnLaunch
         Task {
             let res = await store.createAgentSandbox(
                 config: cfg,
                 initialPolicy: initialPolicy,
+                applyPFOnLaunch: applyPFOnLaunch,
                 startImmediately: startImmediately
             )
             switch res {
             case .success(let launch):
                 selectedSandboxID = launch.name
                 actionFeedback = "\(startImmediately ? "Started" : "Created") sandbox '\(launch.name)' (sha256:\(launch.configSHA256.prefix(12)))."
-                draftName = Self.generateName()
+                store.sandboxDraft.name = SandboxCreatorDraft.generateName()
                 subTab = .fleet
             case .failure(let err):
                 draftError = err.localizedDescription
@@ -1218,39 +1213,39 @@ struct AgentSandboxesView: View {
 
     private func addDraftPort(host: UInt16, container: UInt16) {
         var candidateHost = host
-        while draftPorts.contains(where: { $0.hostPort == candidateHost }) && candidateHost < 65535 {
+        while store.sandboxDraft.ports.contains(where: { $0.hostPort == candidateHost }) && candidateHost < 65535 {
             candidateHost += 1
         }
-        draftPorts.append(SandboxPortPublish(hostAddress: "127.0.0.1", hostPort: candidateHost, containerPort: container, proto: "tcp"))
+        store.sandboxDraft.ports.append(SandboxPortPublish(hostAddress: "127.0.0.1", hostPort: candidateHost, containerPort: container, proto: "tcp"))
     }
 
     private func cloneSandboxToCreator(_ s: AgentSandboxInstance) {
-        draftName = Self.generateName()
-        draftImage = s.image
-        draftAgentId = s.agentId ?? "agent"
-        draftSessionId = s.sessionId ?? ""
-        draftPurpose = s.purpose ?? ""
-        if s.cpus > 0 { draftCPUs = min(32, max(1, s.cpus)) }
+        store.sandboxDraft.name = SandboxCreatorDraft.generateName()
+        store.sandboxDraft.image = s.image
+        store.sandboxDraft.agentId = s.agentId ?? "agent"
+        store.sandboxDraft.sessionId = s.sessionId ?? ""
+        store.sandboxDraft.purpose = s.purpose ?? ""
+        if s.cpus > 0 { store.sandboxDraft.cpus = min(32, max(1, s.cpus)) }
         if s.memoryBytes > 0 {
             let mb = Int(s.memoryBytes / (1024 * 1024))
-            draftMemoryMB = Self.memoryChoices.min(by: { abs($0 - mb) < abs($1 - mb) }) ?? 2048
+            store.sandboxDraft.memoryMB = Self.memoryChoices.min(by: { abs($0 - mb) < abs($1 - mb) }) ?? 2048
         }
-        draftReadOnlyRootFS = s.readOnlyRootFS
+        store.sandboxDraft.readOnlyRootFS = s.readOnlyRootFS
         if let net = s.networkName {
             if net == AppleContainerService.internalNetworkName {
-                draftNetworkMode = .internalOnly
+                store.sandboxDraft.networkMode = .internalOnly
             } else if net == "default" {
-                draftNetworkMode = .defaultVMNet
+                store.sandboxDraft.networkMode = .defaultVMNet
             } else {
-                draftNetworkMode = .custom
-                draftCustomNetwork = net
+                store.sandboxDraft.networkMode = .custom
+                store.sandboxDraft.customNetwork = net
             }
         }
-        draftPorts = s.publishedPorts.compactMap { parsePublishedPortDisplay($0) }
+        store.sandboxDraft.ports = s.publishedPorts.compactMap { parsePublishedPortDisplay($0) }
         if let pol = store.sandboxPolicies[s.id] {
-            draftInitialEgressMode = pol.egressMode == .quarantined ? .allowlist : pol.egressMode
-            draftInitialBlockLAN = pol.blockPrivateLAN
-            draftInitialRules = pol.rules
+            store.sandboxDraft.initialEgressMode = pol.egressMode == .quarantined ? .allowlist : pol.egressMode
+            store.sandboxDraft.initialBlockLAN = pol.blockPrivateLAN
+            store.sandboxDraft.initialRules = pol.rules
         }
         subTab = .create
         actionFeedback = "Cloned '\(s.id)' into Create Sandbox — adjust ports/network and launch."

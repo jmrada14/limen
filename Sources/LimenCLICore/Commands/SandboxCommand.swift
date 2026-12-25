@@ -46,6 +46,7 @@ public struct SandboxCommand: AsyncParsableCommand {
             SandboxExecCommand.self,
             SandboxLogsCommand.self,
             SandboxStatsCommand.self,
+            SandboxStartCommand.self,
             SandboxStopCommand.self,
             SandboxRemoveCommand.self,
             SandboxQuarantineCommand.self,
@@ -764,6 +765,28 @@ public struct SandboxStatsCommand: AsyncParsableCommand {
             }
             throw ExitCode.failure
         }
+    }
+}
+
+// MARK: - `limen sandbox start`
+
+public struct SandboxStartCommand: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
+        commandName: "start",
+        abstract: "Start an existing stopped or created sandbox."
+    )
+
+    @Argument(help: "Sandbox name/ID.")
+    var name: String
+
+    @Flag(name: .long, help: "Output JSON.")
+    var json: Bool = false
+
+    public init() {}
+
+    public func run() async throws {
+        let res = AppleContainerService.startSandbox(name: name)
+        try SandboxCLIHelpers.emitActionResult(res, json: json)
     }
 }
 

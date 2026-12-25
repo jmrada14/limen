@@ -61,6 +61,7 @@
   - `exec <name> [--workdir] [--user] [--env] [--agent] [--session] [--timeout] [--json] -- <cmd...>`.
   - `logs <name>`: `--tail <N>`, `--boot`, `--json`.
   - `stats [<name>]`: `--json`.
+  - `start <name>`: `--json`.
   - `stop <name>`: `-t/--time <sec>`, `--json`.
   - `rm <name>` *(alias: `delete`)*: `-f/--force`, `-y/--yes`, `--json`.
   - `quarantine <name>`: `--dry-run`, `--json`. Resolves the VM's `vmnet` IP and applies a PF block rule inside `com.apple/limen.defense`.

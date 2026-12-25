@@ -79,6 +79,7 @@ final class CLIAgentUsabilityTests: XCTestCase {
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["defense", "block-ip", "198.51.100.25", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["defense", "shield-port", "8080", "--proto", "tcp", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "presets", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "start", "sbx-1", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "run", "--preset", "airgapped", "--block-lan", "--egress", "https-only", "--dns-domain", "local.dev", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "network", "list", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "network", "create", "agent-net", "--internal", "--subnet", "10.88.0.0/24", "--json"]))

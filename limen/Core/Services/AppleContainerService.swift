@@ -1830,6 +1830,35 @@ public enum AppleContainerService {
         return .failure(.commandFailed(err.isEmpty ? "Failed to fetch logs for '\(name)'." : err))
     }
 
+    nonisolated public static func startSandbox(name: String) -> Result<String, SandboxServiceError> {
+        guard let bin = locateBinary() else {
+            return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
+        }
+        let res = runCommand(executable: bin, arguments: ["start", name], timeoutSeconds: 30.0)
+        if res.exitCode == 0 {
+            let inst = inspectSandbox(name: name).toOptional
+            if var savedPolicy = SandboxNetworkPolicyStore.shared.policy(for: name), let ip = inst?.ipAddress {
+                savedPolicy.vmIPAddress = ip
+                savedPolicy.gatewayIP = inst?.gateway ?? savedPolicy.gatewayIP
+                SandboxNetworkPolicyStore.shared.upsert(savedPolicy)
+            }
+            AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+                sandboxName: name,
+                agentId: inst?.agentId,
+                sessionId: inst?.sessionId,
+                eventType: .started,
+                summary: "Started sandbox '\(name)'",
+                command: "container start \(name)",
+                exitCode: res.exitCode,
+                durationMs: res.durationMs,
+                vmIPAddress: inst?.ipAddress
+            ))
+            return .success("Started sandbox '\(name)'.")
+        }
+        let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failure(.commandFailed(err.isEmpty ? "Failed to start sandbox '\(name)'." : err))
+    }
+
     nonisolated public static func stopSandbox(name: String, timeoutSeconds: Int = 5) -> Result<String, SandboxServiceError> {
         guard let bin = locateBinary() else {
             return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))

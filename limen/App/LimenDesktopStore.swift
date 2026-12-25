@@ -69,6 +69,45 @@ struct SecurityTimelineEvent: Identifiable, Codable, Equatable, Sendable {
     let relatedAddress: String?
 }
 
+struct SandboxCreatorDraft: Equatable {
+    var preset: SandboxSecurityPreset = .workspaceRO
+    var name: String = SandboxCreatorDraft.generateName()
+    var image: String = "alpine:latest"
+    var agentId: String = "agent"
+    var sessionId: String = ""
+    var purpose: String = ""
+    var cpus: Int = 2
+    var memoryMB: Int = 2048
+    var readOnlyRootFS: Bool = true
+    var tmpfsEnabled: Bool = true
+    var networkMode: SandboxNetworkMode = .internalOnly
+    var customNetwork: String = ""
+    var disableDNS: Bool = true
+    var dnsServersText: String = "1.1.1.1"
+    var dnsDomain: String = ""
+    var dnsSearchText: String = ""
+    var dropAllCaps: Bool = true
+    var dropRiskyCaps: Bool = true
+    var initProcess: Bool = true
+    var rosetta: Bool = false
+    var forwardSSH: Bool = false
+    var autoRemove: Bool = false
+    var workdir: String = "/workspace"
+    var mounts: [SandboxMount] = []
+    var ports: [SandboxPortPublish] = []
+    var sockets: [SandboxSocketPublish] = []
+    var initialEgressMode: SandboxEgressMode = .unrestricted
+    var initialBlockLAN: Bool = true
+    var initialRules: [SandboxNetworkRule] = []
+    var applyPFOnLaunch: Bool = false
+    var envLines: String = ""
+
+    static func generateName() -> String {
+        let suffix = Int(Date().timeIntervalSince1970) % 100_000
+        return "agent-sbx-\(suffix)"
+    }
+}
+
 struct TrafficSample: Identifiable {
     let id: Int
     let timestamp: Date
@@ -259,6 +298,8 @@ final class LimenDesktopStore: ObservableObject {
     @Published var sandboxes: [AgentSandboxInstance] = []
     @Published var containerNetworks: [AppleContainerNetwork] = []
     @Published var sandboxPolicies: [String: SandboxNetworkPolicy] = [:]
+    @Published var pfAppliedSandboxPolicies: [String: SandboxNetworkPolicy] = [:]
+    @Published var sandboxDraft: SandboxCreatorDraft = SandboxCreatorDraft()
     @Published var sandboxTraces: [SandboxTraceEvent] = []
     @Published var isRefreshingSandboxes: Bool = false
     @Published var isPerformingSandboxAction: Bool = false
@@ -960,6 +1001,11 @@ final class LimenDesktopStore: ObservableObject {
                 case .success(let msg):
                     self.firewallRules = rules.filter { !$0.isExpired }
                     self.isLockdownEnabled = lockdown
+                    self.pfAppliedSandboxPolicies = Dictionary(
+                        uniqueKeysWithValues: effectivePolicies
+                            .filter { $0.hasActiveRestrictions }
+                            .map { ($0.sandboxName, $0) }
+                    )
                     self.showFirewallPasswordSheet = false
                     self.firewallAuthError = nil
                     self.pendingFirewallRules = nil
@@ -1468,6 +1514,7 @@ final class LimenDesktopStore: ObservableObject {
     func createAgentSandbox(
         config: AgentSandboxConfig,
         initialPolicy: SandboxNetworkPolicy? = nil,
+        applyPFOnLaunch: Bool = false,
         startImmediately: Bool = true
     ) async -> Result<SandboxLaunchResult, SandboxServiceError> {
         isPerformingSandboxAction = true
@@ -1478,6 +1525,7 @@ final class LimenDesktopStore: ObservableObject {
         }.value
 
         if case .success(let launch) = res {
+            var appliedTargetPolicy: SandboxNetworkPolicy? = nil
             if var policy = initialPolicy, policy.hasActiveRestrictions {
                 policy.sandboxName = launch.name
                 let savedPolicy = await Task.detached(priority: .userInitiated) { () -> SandboxNetworkPolicy in
@@ -1490,6 +1538,7 @@ final class LimenDesktopStore: ObservableObject {
                     return resolved
                 }.value
                 sandboxPolicies[launch.name] = savedPolicy
+                appliedTargetPolicy = savedPolicy
             }
             appendTimelineEvent(SecurityTimelineEvent(
                 id: "tl-sbx-launch-\(launch.name)-\(Int64(Date().timeIntervalSince1970))",
@@ -1503,6 +1552,15 @@ final class LimenDesktopStore: ObservableObject {
                 relatedAddress: nil
             ))
             statusBanner = "Launched agent sandbox '\(launch.name)'."
+            if applyPFOnLaunch, startImmediately, let pol = appliedTargetPolicy, pol.vmIPAddress != nil {
+                applyFirewallState(
+                    rules: firewallRules,
+                    lockdown: isLockdownEnabled,
+                    sandboxPolicies: Array(sandboxPolicies.values),
+                    description: "Apply initial PF network policy for sandbox '\(launch.name)' (\(pol.egressMode.title))",
+                    successNote: "Applied initial PF policy for '\(launch.name)'."
+                )
+            }
         }
         await refreshSandboxes()
         return res
@@ -1547,6 +1605,32 @@ final class LimenDesktopStore: ObservableObject {
         switch res {
         case .success(let text): return text
         case .failure(let err): return "Error: \(err.localizedDescription)"
+        }
+    }
+
+    func startAgentSandbox(name: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.startSandbox(name: name)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-sbx-start-\(name)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .sandbox,
+                severity: .low,
+                title: "Sandbox Started: \(name)",
+                detail: msg,
+                relatedPid: nil,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
         }
     }
 
