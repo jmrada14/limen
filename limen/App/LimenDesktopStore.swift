@@ -220,6 +220,7 @@ extension BinaryTrustStatus {
 @MainActor
 final class LimenDesktopStore: ObservableObject {
     // Navigation & Global
+    var isShowcaseMode: Bool = CommandLine.arguments.contains("--export-screenshots")
     @Published var selectedSection: DesktopSection = .overview
     @Published var isMonitoring = false
     @Published var isAppActive: Bool = true
@@ -394,6 +395,7 @@ final class LimenDesktopStore: ObservableObject {
     // MARK: - Monitoring Lifecycle
 
     func startMonitoring() {
+        guard !isShowcaseMode else { return }
         guard !isMonitoring else { return }
         isMonitoring = true
         monitorTask?.cancel()
@@ -466,6 +468,7 @@ final class LimenDesktopStore: ObservableObject {
 
     /// Single-pass off-main-thread system snapshot (1 process scan, 1 socket scan, 1 interface scan).
     func refreshAll() async {
+        guard !isShowcaseMode else { return }
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
@@ -721,6 +724,7 @@ final class LimenDesktopStore: ObservableObject {
     // MARK: - Host Security, Baseline & macOS Notifications
 
     func refreshHostSecurity() async {
+        guard !isShowcaseMode else { return }
         guard !isAuditingHostSecurity else { return }
         isAuditingHostSecurity = true
         defer { isAuditingHostSecurity = false }
@@ -1459,6 +1463,7 @@ final class LimenDesktopStore: ObservableObject {
     // MARK: - Native Apple Container Agent Sandboxes
 
     func refreshSandboxes() async {
+        guard !isShowcaseMode else { return }
         guard !isRefreshingSandboxes else { return }
         isRefreshingSandboxes = true
         defer { isRefreshingSandboxes = false }

@@ -277,8 +277,9 @@ struct AgentSandboxesView: View {
                     Text(tab.rawValue).tag(tab)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 590)
+            .fixedSize()
 
             StatusPill(text: runtimeLabel, color: runtimeTint)
 

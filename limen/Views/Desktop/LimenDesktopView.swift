@@ -15,105 +15,33 @@ struct LimenDesktopView: View {
     @ObservedObject var aiAssistant: LimenAIAssistant
 
     var body: some View {
-        NavigationSplitView {
-            List(DesktopSection.allCases, selection: $store.selectedSection) { section in
-                HStack(spacing: 8) {
-                    Image(systemName: section.icon)
-                        .frame(width: 18)
-                        .foregroundStyle(section == .anomalies && !store.activeAnomalies.isEmpty ? .red : .accentColor)
-                    Text(section.rawValue)
-                        .font(.system(.body, weight: store.selectedSection == section ? .semibold : .regular))
-                    Spacer()
-                    if section == .anomalies && !store.activeAnomalies.isEmpty {
-                        Text("\(store.activeAnomalies.count)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.red.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.red)
-                    } else if section == .hostSecurity && store.hostSecurityWarningCount > 0 {
-                        Text("\(store.hostSecurityWarningCount)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.orange)
-                    } else if section == .activeDefense && store.activeDefenseBadgeCount > 0 {
-                        Text("\(store.activeDefenseBadgeCount)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background((store.isLockdownEnabled ? Color.red : Color.purple).opacity(0.18), in: Capsule())
-                            .foregroundStyle(store.isLockdownEnabled ? .red : .purple)
-                    } else if section == .sandboxes && store.runningSandboxCount > 0 {
-                        Text("\(store.runningSandboxCount)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.green)
-                    }
-                }
-                .padding(.vertical, 2)
-                .tag(section)
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
+        Group {
+            if store.isShowcaseMode {
+                HStack(spacing: 0) {
+                    showcaseSidebar
+                        .frame(width: 222)
+                        .background(Color(red: 0.11, green: 0.11, blue: 0.125))
                     Divider()
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(store.isMonitoring ? Color.green : Color.secondary)
-                            .frame(width: 7, height: 7)
-                        Text(store.isMonitoring ? "Live Monitoring" : "Paused")
-                            .font(.caption2)
-                            .fontWeight(.medium)
-                        Spacer()
-                        if let updated = store.lastUpdated {
-                            Text(updated.formatted(date: .omitted, time: .standard))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .navigationTitle("Limen — \(store.selectedSection.rawValue)")
+            } else {
+                NavigationSplitView {
+                    List(DesktopSection.allCases, selection: $store.selectedSection) { section in
+                        sidebarRowContent(for: section)
+                            .tag(section)
                     }
-                    Text("\(store.hardwareProfile.cpuBrand) • \(store.hardwareProfile.performanceCores)P+\(store.hardwareProfile.efficiencyCores)E")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            }
-        } detail: {
-            Group {
-                switch store.selectedSection {
-                case .overview:
-                    OverviewView(store: store, packetStore: packetStore)
-                case .anomalies:
-                    AnomaliesView(store: store)
-                case .network:
-                    NetworkSecurityView(store: store)
-                case .surface:
-                    SurfaceControlView(store: store)
-                case .wifi:
-                    WiFiSecurityView(store: store)
-                case .hostSecurity:
-                    HostSecurityView(store: store)
-                case .activeDefense:
-                    ActiveDefenseView(store: store, packetStore: packetStore)
-                case .sandboxes:
-                    AgentSandboxesView(store: store, packetStore: packetStore)
-                case .packets:
-                    PacketAnalyzerView(store: packetStore)
-                case .assistant:
-                    AIAssistantView(assistant: aiAssistant, desktopStore: store, packetStore: packetStore)
+                    .listStyle(.sidebar)
+                    .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
+                    .safeAreaInset(edge: .bottom) {
+                        sidebarFooter
+                    }
+                } detail: {
+                    detailContent
+                        .navigationTitle("Limen — \(store.selectedSection.rawValue)")
                 }
             }
-            .navigationTitle("Limen — \(store.selectedSection.rawValue)")
         }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
@@ -153,6 +81,17 @@ struct LimenDesktopView: View {
         }
         .frame(minWidth: 960, minHeight: 620)
         .onAppear {
+            if let exportDir = ScreenshotShowcaseExporter.exportDirectoryFromCommandLine() {
+                Task { @MainActor in
+                    await ScreenshotShowcaseExporter.run(
+                        outputDirectory: exportDir,
+                        store: store,
+                        packetStore: packetStore,
+                        aiAssistant: aiAssistant
+                    )
+                }
+                return
+            }
             store.isAppActive = NSApplication.shared.isActive
             store.startMonitoring()
         }
@@ -165,6 +104,123 @@ struct LimenDesktopView: View {
         .sheet(isPresented: $store.showFirewallPasswordSheet) {
             FirewallPasswordSheet(store: store)
         }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch store.selectedSection {
+        case .overview:
+            OverviewView(store: store, packetStore: packetStore)
+        case .anomalies:
+            AnomaliesView(store: store)
+        case .network:
+            NetworkSecurityView(store: store)
+        case .surface:
+            SurfaceControlView(store: store)
+        case .wifi:
+            WiFiSecurityView(store: store)
+        case .hostSecurity:
+            HostSecurityView(store: store)
+        case .activeDefense:
+            ActiveDefenseView(store: store, packetStore: packetStore)
+        case .sandboxes:
+            AgentSandboxesView(store: store, packetStore: packetStore)
+        case .packets:
+            PacketAnalyzerView(store: packetStore)
+        case .assistant:
+            AIAssistantView(assistant: aiAssistant, desktopStore: store, packetStore: packetStore)
+        }
+    }
+
+    private var showcaseSidebar: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(DesktopSection.allCases) { section in
+                let isSelected = (store.selectedSection == section)
+                sidebarRowContent(for: section)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        isSelected ? Color.accentColor.opacity(0.24) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+            }
+            Spacer()
+            sidebarFooter
+        }
+        .padding(.top, 10)
+        .padding(.horizontal, 8)
+    }
+
+    private func sidebarRowContent(for section: DesktopSection) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: section.icon)
+                .frame(width: 18)
+                .foregroundStyle(section == .anomalies && !store.activeAnomalies.isEmpty ? .red : .accentColor)
+            Text(section.rawValue)
+                .font(.system(.body, weight: store.selectedSection == section ? .semibold : .regular))
+                .lineLimit(1)
+            Spacer()
+            if section == .anomalies && !store.activeAnomalies.isEmpty {
+                Text("\(store.activeAnomalies.count)")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.red.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.red)
+            } else if section == .hostSecurity && store.hostSecurityWarningCount > 0 {
+                Text("\(store.hostSecurityWarningCount)")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+            } else if section == .activeDefense && store.activeDefenseBadgeCount > 0 {
+                Text("\(store.activeDefenseBadgeCount)")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background((store.isLockdownEnabled ? Color.red : Color.purple).opacity(0.18), in: Capsule())
+                    .foregroundStyle(store.isLockdownEnabled ? .red : .purple)
+            } else if section == .sandboxes && store.runningSandboxCount > 0 {
+                Text("\(store.runningSandboxCount)")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.green.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.green)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var sidebarFooter: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(store.isMonitoring ? Color.green : Color.secondary)
+                    .frame(width: 7, height: 7)
+                Text(store.isMonitoring ? "Live Monitoring" : "Paused")
+                    .font(.caption2)
+                    .fontWeight(.medium)
+                Spacer()
+                if let updated = store.lastUpdated {
+                    Text(updated.formatted(date: .omitted, time: .standard))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("\(store.hardwareProfile.cpuBrand) • \(store.hardwareProfile.performanceCores)P+\(store.hardwareProfile.efficiencyCores)E")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private func exportSecurityReport() {

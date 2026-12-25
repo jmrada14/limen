@@ -137,7 +137,7 @@ struct ActiveDefenseView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 440)
+            .fixedSize()
 
             Spacer()
 
