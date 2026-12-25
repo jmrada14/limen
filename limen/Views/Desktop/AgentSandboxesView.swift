@@ -21,8 +21,6 @@ struct AgentSandboxesView: View {
     @State private var execCommand = "uname -a && id"
     @State private var execResult: SandboxExecResult?
     @State private var execError: String?
-    @State private var logsText = ""
-    @State private var showBootLog = false
     @State private var actionFeedback: String?
     @State private var draftError: String?
     @State private var newSocketHostPath: String = ""
@@ -691,30 +689,11 @@ struct AgentSandboxesView: View {
                 }
             }
 
-            SectionCard(title: "Logs") {
-                HStack(spacing: 8) {
-                    Toggle("Boot Log", isOn: $showBootLog)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                    Spacer()
-                    Button("Fetch Logs") {
-                        Task { logsText = await store.fetchAgentSandboxLogs(name: s.id, bootLog: showBootLog) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                if !logsText.isEmpty {
-                    ScrollView {
-                        Text(logsText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 200)
-                    .padding(8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                }
-            }
+            SandboxLiveLogsCard(
+                store: store,
+                sandbox: s,
+                actionFeedback: $actionFeedback
+            )
         }
     }
 
@@ -1373,7 +1352,7 @@ struct AgentSandboxesView: View {
         case .exec: return .blue
         case .stopped: return .secondary
         case .deleted: return .orange
-        case .pfQuarantined, .policyBlocked: return .red
+        case .pfQuarantined, .policyBlocked, .stageOutBlocked: return .red
         case .pfReleased: return .teal
         case .autoQuarantined: return .red
         case .networkPolicyUpdated, .networkAction: return .indigo

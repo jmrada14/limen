@@ -119,6 +119,7 @@ public struct SandboxEphemeralTaskSpec: Codable, Equatable, Sendable {
     public var sessionId: String
     public var environment: [String: String]
     public var networkPolicy: SandboxNetworkPolicy?
+    public var blockExecutablesOnStageOut: Bool
 
     nonisolated public init(
         name: String? = nil,
@@ -134,7 +135,8 @@ public struct SandboxEphemeralTaskSpec: Codable, Equatable, Sendable {
         agentId: String = "agent",
         sessionId: String = "",
         environment: [String: String] = [:],
-        networkPolicy: SandboxNetworkPolicy? = nil
+        networkPolicy: SandboxNetworkPolicy? = nil,
+        blockExecutablesOnStageOut: Bool = false
     ) {
         self.name = name
         self.image = image
@@ -150,6 +152,7 @@ public struct SandboxEphemeralTaskSpec: Codable, Equatable, Sendable {
         self.sessionId = sessionId
         self.environment = environment
         self.networkPolicy = networkPolicy
+        self.blockExecutablesOnStageOut = blockExecutablesOnStageOut
     }
 }
 
@@ -171,6 +174,7 @@ public struct SandboxTaskReceipt: Codable, Equatable, Sendable {
     public let destroyed: Bool
     public let timestamp: Date
     public let traceId: String?
+    public let stageOutAudit: SandboxStageOutAuditReport?
     public let receiptSHA256: String
 
     nonisolated public init(
@@ -190,7 +194,8 @@ public struct SandboxTaskReceipt: Codable, Equatable, Sendable {
         stderr: String,
         destroyed: Bool,
         timestamp: Date = Date(),
-        traceId: String? = nil
+        traceId: String? = nil,
+        stageOutAudit: SandboxStageOutAuditReport? = nil
     ) {
         self.taskId = taskId
         self.dryRun = dryRun
@@ -209,6 +214,7 @@ public struct SandboxTaskReceipt: Codable, Equatable, Sendable {
         self.destroyed = destroyed
         self.timestamp = timestamp
         self.traceId = traceId
+        self.stageOutAudit = stageOutAudit
 
         let canonical = [
             "task=\(taskId)",
@@ -230,15 +236,40 @@ public struct SandboxTaskReceipt: Codable, Equatable, Sendable {
 
 extension AppleContainerService {
     /// Policy-validated file/folder copy between host and container (`container copy`).
-    /// Blocks reading or overwriting sensitive host directories (`~/.ssh`, Keychains, `/etc`, `~/Library/LaunchAgents`, etc.).
+    /// When copying out of a sandbox (`.sandboxToHost`), extracts into a quarantine staging directory first
+    /// and runs the 50 GB/s ARM64 NEON IOC & symlink security gate before writing to the host destination.
     nonisolated public static func copyFiles(
         sandboxName: String,
         direction: SandboxCopyDirection,
         hostPath: String,
         containerPath: String,
+        blockExecutables: Bool = false,
+        allowFlaggedPayloads: Bool = false,
         agentId: String? = nil,
         sessionId: String? = nil
     ) -> Result<String, SandboxServiceError> {
+        copyFilesAudited(
+            sandboxName: sandboxName,
+            direction: direction,
+            hostPath: hostPath,
+            containerPath: containerPath,
+            blockExecutables: blockExecutables,
+            allowFlaggedPayloads: allowFlaggedPayloads,
+            agentId: agentId,
+            sessionId: sessionId
+        ).map(\.message)
+    }
+
+    nonisolated public static func copyFilesAudited(
+        sandboxName: String,
+        direction: SandboxCopyDirection,
+        hostPath: String,
+        containerPath: String,
+        blockExecutables: Bool = false,
+        allowFlaggedPayloads: Bool = false,
+        agentId: String? = nil,
+        sessionId: String? = nil
+    ) -> Result<(message: String, audit: SandboxStageOutAuditReport?), SandboxServiceError> {
         let cleanName = sandboxName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, !cleanName.contains(":") else {
             return .failure(.validationFailed("Invalid sandbox name '\(sandboxName)'."))
@@ -261,8 +292,6 @@ extension AppleContainerService {
                 return .failure(err)
             }
         case .sandboxToHost:
-            // Validate both the target path (if it exists) and its parent directory against symlink/credential escapes,
-            // plus block writing into macOS persistence locations (`LaunchAgents`, `LaunchDaemons`).
             let expanded = (hostPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
             let parentDir = (expanded as NSString).deletingLastPathComponent
             switch validateHostMountPath(parentDir.isEmpty ? expanded : parentDir) {
@@ -285,28 +314,94 @@ extension AppleContainerService {
             return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
         }
 
-        let src = direction == .hostToSandbox ? resolvedHost : "\(cleanName):\(cleanContainer)"
-        let dst = direction == .hostToSandbox ? "\(cleanName):\(cleanContainer)" : resolvedHost
-        let args = ["copy", src, dst]
+        if direction == .hostToSandbox {
+            let args = ["copy", resolvedHost, "\(cleanName):\(cleanContainer)"]
+            let res = runCommand(executable: bin, arguments: args, timeoutSeconds: 60.0)
+            if res.exitCode == 0 {
+                let arrow = "\(resolvedHost) -> \(cleanName):\(cleanContainer)"
+                AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+                    sandboxName: cleanName,
+                    agentId: agentId,
+                    sessionId: sessionId,
+                    eventType: .fileCopy,
+                    summary: "Copied \(arrow)",
+                    command: renderShellPreview(binaryPath: "container", arguments: args),
+                    exitCode: res.exitCode,
+                    durationMs: res.durationMs
+                ))
+                return .success(("Copied \(arrow).", nil))
+            }
+            let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(.commandFailed(err.isEmpty ? "container copy failed." : err))
+        }
+
+        // `.sandboxToHost`: extract into quarantine temp staging directory first and run NEON security gate.
+        let fm = FileManager.default
+        let quarantineDir = fm.temporaryDirectory.appendingPathComponent("limen-stageout-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: quarantineDir, withIntermediateDirectories: true)
+        } catch {
+            return .failure(.commandFailed("Unable to create temporary quarantine staging directory: \(error.localizedDescription)"))
+        }
+        defer {
+            try? fm.removeItem(at: quarantineDir)
+        }
+
+        let leafName = (resolvedHost as NSString).lastPathComponent
+        let stagedTarget = quarantineDir.appendingPathComponent(leafName.isEmpty ? "artifact" : leafName).path
+        let args = ["copy", "\(cleanName):\(cleanContainer)", stagedTarget]
         let res = runCommand(executable: bin, arguments: args, timeoutSeconds: 60.0)
-        if res.exitCode == 0 {
-            let arrow = direction == .hostToSandbox
-                ? "\(resolvedHost) -> \(cleanName):\(cleanContainer)"
-                : "\(cleanName):\(cleanContainer) -> \(resolvedHost)"
+        guard res.exitCode == 0 else {
+            let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(.commandFailed(err.isEmpty ? "container copy failed." : err))
+        }
+
+        let audit = auditStagedOutput(
+            at: stagedTarget,
+            blockExecutables: blockExecutables,
+            allowFlaggedPayloads: allowFlaggedPayloads
+        )
+        let arrow = "\(cleanName):\(cleanContainer) -> \(resolvedHost)"
+        guard audit.passed else {
+            let reason = audit.blockReason ?? "Threat or symlink detected in container artifact"
             AppleContainerTraceStore.shared.record(SandboxTraceEvent(
                 sandboxName: cleanName,
                 agentId: agentId,
                 sessionId: sessionId,
-                eventType: .fileCopy,
-                summary: "Copied \(arrow)",
-                command: renderShellPreview(binaryPath: "container", arguments: args),
-                exitCode: res.exitCode,
-                durationMs: res.durationMs
+                eventType: .stageOutBlocked,
+                summary: "NEON Stage-Out Gate BLOCKED \(arrow): \(reason)",
+                command: renderShellPreview(binaryPath: "container", arguments: ["copy", "\(cleanName):\(cleanContainer)", resolvedHost]),
+                exitCode: 1,
+                durationMs: res.durationMs + audit.scanDurationMs
             ))
-            return .success("Copied \(arrow).")
+            return .failure(.validationFailed("NEON Stage-Out Security Gate blocked copy (\(reason))."))
         }
-        let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
-        return .failure(.commandFailed(err.isEmpty ? "container copy failed." : err))
+
+        do {
+            let destParent = (resolvedHost as NSString).deletingLastPathComponent
+            if !destParent.isEmpty && !fm.fileExists(atPath: destParent) {
+                try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+            }
+            if fm.fileExists(atPath: resolvedHost) {
+                try fm.removeItem(atPath: resolvedHost)
+            }
+            try fm.moveItem(atPath: stagedTarget, toPath: resolvedHost)
+        } catch {
+            return .failure(.commandFailed("Audited artifact passed NEON gate but failed to move to '\(resolvedHost)': \(error.localizedDescription)"))
+        }
+
+        let scanNote = "\(audit.scannedFileCount) file(s), \(String(format: "%.2f", audit.scanDurationMs))ms NEON clean"
+        AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+            sandboxName: cleanName,
+            agentId: agentId,
+            sessionId: sessionId,
+            eventType: .fileCopy,
+            summary: "Copied \(arrow) (\(scanNote))",
+            command: renderShellPreview(binaryPath: "container", arguments: ["copy", "\(cleanName):\(cleanContainer)", resolvedHost]),
+            exitCode: 0,
+            durationMs: res.durationMs + audit.scanDurationMs
+        ))
+        return .success(("Copied \(arrow) (\(scanNote)).", audit))
     }
 
     /// Commits a sandbox container's filesystem into a reusable local OCI image (`container commit`).
@@ -530,24 +625,56 @@ extension AppleContainerService {
             return .failure(err)
         }
 
-        // Stage declared output artifacts back out.
+        // Stage declared output artifacts back out through the NEON security gate.
         var completedOuts: [String] = []
         var copyOutWarnings: [String] = []
+        var aggregatedManifest: [SandboxAuditedFile] = []
+        var aggregatedSymlinks: [String] = []
+        var aggregatedThreats: [String] = []
+        var aggregatedExecs: [String] = []
+        var aggregatedBytes: UInt64 = 0
+        var aggregatedScanMs: Double = 0
+        var gateBlockedReason: String? = nil
+
         for item in spec.stageOut {
-            switch copyFiles(
+            switch copyFilesAudited(
                 sandboxName: sbxName,
                 direction: .sandboxToHost,
                 hostPath: item.hostPath,
                 containerPath: item.containerPath,
+                blockExecutables: spec.blockExecutablesOnStageOut,
                 agentId: spec.agentId,
                 sessionId: spec.sessionId
             ) {
-            case .success:
+            case .success(let (_, audit)):
                 completedOuts.append("\(item.containerPath) -> \(item.hostPath)")
+                if let audit {
+                    aggregatedManifest.append(contentsOf: audit.manifest)
+                    aggregatedSymlinks.append(contentsOf: audit.blockedSymlinks)
+                    aggregatedThreats.append(contentsOf: audit.threatFindings)
+                    aggregatedExecs.append(contentsOf: audit.executableFiles)
+                    aggregatedBytes += audit.totalBytes
+                    aggregatedScanMs += audit.scanDurationMs
+                }
             case .failure(let err):
-                copyOutWarnings.append("[stage-out warning] \(err.localizedDescription)")
+                copyOutWarnings.append("[stage-out] \(err.localizedDescription)")
+                if err.localizedDescription.contains("NEON Stage-Out Security Gate") {
+                    gateBlockedReason = err.localizedDescription
+                }
             }
         }
+
+        let combinedAudit: SandboxStageOutAuditReport? = spec.stageOut.isEmpty ? nil : SandboxStageOutAuditReport(
+            passed: gateBlockedReason == nil,
+            scannedFileCount: aggregatedManifest.count,
+            totalBytes: aggregatedBytes,
+            scanDurationMs: aggregatedScanMs,
+            manifest: aggregatedManifest,
+            blockedSymlinks: aggregatedSymlinks,
+            threatFindings: aggregatedThreats,
+            executableFiles: aggregatedExecs,
+            blockReason: gateBlockedReason
+        )
 
         // Tear down ephemeral VM immediately.
         if case .success = deleteSandbox(name: sbxName, force: true) {
@@ -589,7 +716,8 @@ extension AppleContainerService {
             stdout: execRes.stdout,
             stderr: combinedStderr,
             destroyed: destroyed,
-            traceId: traceEv.id
+            traceId: traceEv.id,
+            stageOutAudit: combinedAudit
         ))
     }
 

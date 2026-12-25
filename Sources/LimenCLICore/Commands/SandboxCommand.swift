@@ -54,6 +54,7 @@ public struct SandboxCommand: AsyncParsableCommand {
             SandboxRemoveCommand.self,
             SandboxQuarantineCommand.self,
             SandboxCopyCommand.self,
+            SandboxDiffCommand.self,
             SandboxCommitCommand.self,
             SandboxExportCommand.self,
             SandboxTaskCommand.self,
@@ -732,14 +733,20 @@ public struct SandboxExecCommand: AsyncParsableCommand {
 public struct SandboxLogsCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "logs",
-        abstract: "Fetch stdio or boot logs from a sandbox."
+        abstract: "Fetch or tail stdio or VM boot logs from a sandbox."
     )
 
     @Argument(help: "Sandbox name/ID.")
     var name: String
 
-    @Option(name: .long, help: "Number of trailing log lines (default: 200).")
+    @Option(name: [.customShort("n"), .long], help: "Number of trailing log lines (default: 200; 0 for all).")
     var tail: Int = 200
+
+    @Option(name: .long, help: "Case-insensitive substring filter applied to log lines.")
+    var grep: String?
+
+    @Option(name: .long, help: "Bounded live follow duration in seconds (0 = instant snapshot, max 120).")
+    var followSeconds: Int = 0
 
     @Flag(name: .long, help: "Fetch VM boot log instead of stdio.")
     var boot: Bool = false
@@ -750,17 +757,70 @@ public struct SandboxLogsCommand: AsyncParsableCommand {
     public init() {}
 
     public func run() async throws {
+        let boundedFollow = max(0, min(120, followSeconds))
+        let filterNeedle = grep?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func applyFilter(_ raw: String) -> String {
+            guard let filterNeedle, !filterNeedle.isEmpty else { return raw }
+            return raw
+                .split(whereSeparator: \.isNewline)
+                .filter { $0.localizedCaseInsensitiveContains(filterNeedle) }
+                .joined(separator: "\n")
+        }
+
+        if boundedFollow > 0 && !json {
+            let deadline = Date().addingTimeInterval(TimeInterval(boundedFollow))
+            var previousLinesCount = 0
+            var firstPass = true
+            while true {
+                if case .success(let text) = AppleContainerService.fetchLogs(name: name, tail: firstPass ? tail : 0, bootLog: boot) {
+                    let allLines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+                    if firstPass {
+                        let filtered = applyFilter(text)
+                        if !filtered.isEmpty {
+                            print(filtered, terminator: filtered.hasSuffix("\n") ? "" : "\n")
+                        }
+                        if case .success(let fullText) = AppleContainerService.fetchLogs(name: name, tail: 0, bootLog: boot) {
+                            previousLinesCount = fullText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+                        } else {
+                            previousLinesCount = allLines.count
+                        }
+                        firstPass = false
+                    } else if allLines.count > previousLinesCount {
+                        let delta = allLines.dropFirst(max(0, previousLinesCount - 1)).joined(separator: "\n")
+                        let filtered = applyFilter(delta)
+                        if !filtered.isEmpty {
+                            print(filtered, terminator: filtered.hasSuffix("\n") ? "" : "\n")
+                        }
+                        previousLinesCount = allLines.count
+                    }
+                }
+                if Date() >= deadline { break }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            return
+        }
+
+        if boundedFollow > 0 && json {
+            try await Task.sleep(nanoseconds: UInt64(boundedFollow) * 1_000_000_000)
+        }
+
         switch AppleContainerService.fetchLogs(name: name, tail: tail, bootLog: boot) {
-        case .success(let text):
+        case .success(let rawText):
+            let text = applyFilter(rawText)
             if json {
                 struct LogsPayload: Encodable {
                     let name: String
                     let bootLog: Bool
+                    let lineCount: Int
                     let logs: String
                 }
-                try JSONOutput.printJSON(LogsPayload(name: name, bootLog: boot, logs: text))
+                let lineCount = text.isEmpty ? 0 : text.split(whereSeparator: \.isNewline).count
+                try JSONOutput.printJSON(LogsPayload(name: name, bootLog: boot, lineCount: lineCount, logs: text))
             } else {
-                print(text, terminator: text.hasSuffix("\n") ? "" : "\n")
+                if !text.isEmpty {
+                    print(text, terminator: text.hasSuffix("\n") ? "" : "\n")
+                }
             }
         case .failure(let err):
             if json {

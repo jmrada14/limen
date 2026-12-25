@@ -303,6 +303,8 @@ final class LimenDesktopStore: ObservableObject {
     @Published var pfAppliedSandboxPolicies: [String: SandboxNetworkPolicy] = [:]
     @Published var pfKernelStatus: PFKernelAnchorStatus?
     @Published var lastTaskReceipt: SandboxTaskReceipt?
+    @Published var lastStageOutAudit: SandboxStageOutAuditReport?
+    @Published var lastSandboxDiff: SandboxDirectoryDiffReport?
     @Published var sandboxDraft: SandboxCreatorDraft = SandboxCreatorDraft()
     @Published var sandboxTraces: [SandboxTraceEvent] = []
     private var autoQuarantinedSandboxes: Set<String> = []
@@ -1629,9 +1631,9 @@ final class LimenDesktopStore: ObservableObject {
         return res
     }
 
-    func fetchAgentSandboxLogs(name: String, bootLog: Bool) async -> String {
+    func fetchAgentSandboxLogs(name: String, tail: Int = 200, bootLog: Bool) async -> String {
         let res = await Task.detached(priority: .utility) {
-            AppleContainerService.fetchLogs(name: name, tail: 200, bootLog: bootLog)
+            AppleContainerService.fetchLogs(name: name, tail: tail, bootLog: bootLog)
         }.value
         switch res {
         case .success(let text): return text
@@ -1907,29 +1909,55 @@ final class LimenDesktopStore: ObservableObject {
         sandboxName: String,
         direction: SandboxCopyDirection,
         hostPath: String,
-        containerPath: String
+        containerPath: String,
+        blockExecutables: Bool = false
     ) async -> String {
         isPerformingSandboxAction = true
         defer { isPerformingSandboxAction = false }
         let inst = sandboxes.first(where: { $0.id == sandboxName })
         let res = await Task.detached(priority: .userInitiated) {
-            AppleContainerService.copyFiles(
+            AppleContainerService.copyFilesAudited(
                 sandboxName: sandboxName,
                 direction: direction,
                 hostPath: hostPath,
                 containerPath: containerPath,
+                blockExecutables: blockExecutables,
                 agentId: inst?.agentId,
                 sessionId: inst?.sessionId
             )
         }.value
         sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
         switch res {
-        case .success(let msg):
+        case .success(let (msg, audit)):
+            if let audit {
+                lastStageOutAudit = audit
+            }
             statusBanner = msg
             return msg
         case .failure(let err):
+            statusBanner = err.localizedDescription
             return err.localizedDescription
         }
+    }
+
+    func diffAgentSandboxDirectory(
+        sandboxName: String,
+        containerPath: String,
+        hostBaselinePath: String?
+    ) async -> Result<SandboxDirectoryDiffReport, SandboxServiceError> {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.diffSandboxDirectory(
+                name: sandboxName,
+                containerPath: containerPath,
+                hostBaselinePath: hostBaselinePath
+            )
+        }.value
+        if case .success(let report) = res {
+            lastSandboxDiff = report
+        }
+        return res
     }
 
     func commitAgentSandbox(name: String, imageReference: String) async -> String {

@@ -41,6 +41,12 @@ public struct SandboxCopyCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Session identifier for trace logging.")
     var session: String?
 
+    @Flag(name: .long, help: "Block copying executable binaries/scripts (+x, ELF, Mach-O, #!) out to the host.")
+    var blockExecutables: Bool = false
+
+    @Flag(name: .long, help: "Allow copying flagged NEON/IOC test samples out to the host (symlinks remain blocked).")
+    var allowFlagged: Bool = false
+
     @Flag(name: .long, help: "Output JSON.")
     var json: Bool = false
 
@@ -57,10 +63,10 @@ public struct SandboxCopyCommand: AsyncParsableCommand {
             throw ValidationError("One of <source> or <destination> must specify <sandbox>:/container/path.")
         }
 
-        let res: Result<String, SandboxServiceError>
+        let res: Result<(message: String, audit: SandboxStageOutAuditReport?), SandboxServiceError>
         if let (sbx, cPath) = dstRemote {
             let expandedHost = Self.resolveRelativeHostPath(source)
-            res = AppleContainerService.copyFiles(
+            res = AppleContainerService.copyFilesAudited(
                 sandboxName: sbx,
                 direction: .hostToSandbox,
                 hostPath: expandedHost,
@@ -70,11 +76,13 @@ public struct SandboxCopyCommand: AsyncParsableCommand {
             )
         } else if let (sbx, cPath) = srcRemote {
             let expandedHost = Self.resolveRelativeHostPath(destination)
-            res = AppleContainerService.copyFiles(
+            res = AppleContainerService.copyFilesAudited(
                 sandboxName: sbx,
                 direction: .sandboxToHost,
                 hostPath: expandedHost,
                 containerPath: cPath,
+                blockExecutables: blockExecutables,
+                allowFlaggedPayloads: allowFlagged,
                 agentId: agent,
                 sessionId: session
             )
@@ -82,7 +90,26 @@ public struct SandboxCopyCommand: AsyncParsableCommand {
             throw ExitCode.failure
         }
 
-        try SandboxCLIHelpers.emitActionResult(res, json: json)
+        switch res {
+        case .success(let (msg, audit)):
+            if json {
+                struct CopyJSONPayload: Encodable {
+                    let ok: Bool
+                    let message: String
+                    let stageOutAudit: SandboxStageOutAuditReport?
+                }
+                try JSONOutput.printJSON(CopyJSONPayload(ok: true, message: msg, stageOutAudit: audit))
+            } else {
+                print(msg)
+            }
+        case .failure(let err):
+            if json {
+                try SandboxCLIHelpers.printErrorJSON(err.localizedDescription)
+            } else {
+                fputs("Error: \(err.localizedDescription)\n", stderr)
+            }
+            throw ExitCode.failure
+        }
     }
 
     static func parseContainerEndpoint(_ raw: String) -> (sandbox: String, path: String)? {
@@ -202,6 +229,9 @@ public struct SandboxTaskCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Session identifier for trace logging.")
     var session: String = ""
 
+    @Flag(name: .long, help: "Block copying executable binaries/scripts (+x, ELF, Mach-O, #!) during --stage-out.")
+    var blockExecutables: Bool = false
+
     @Flag(name: .long, help: "Validate paths/policy and emit dry-run receipt without launching a VM.")
     var dryRun: Bool = false
 
@@ -262,7 +292,8 @@ public struct SandboxTaskCommand: AsyncParsableCommand {
             timeoutSeconds: timeout,
             agentId: agent,
             sessionId: session,
-            environment: envMap
+            environment: envMap,
+            blockExecutablesOnStageOut: blockExecutables
         )
 
         switch AppleContainerService.runEphemeralTask(spec, dryRun: dryRun) {
@@ -735,6 +766,81 @@ public struct SandboxTrafficCommand: AsyncParsableCommand {
             let flag = d.isThreatFlagged ? style.red(" [THREAT: \(d.threatReason ?? "flagged")]") : ""
             let ruleSpec = d.port.map { "\(d.suggestedRuleTarget):\($0)/\(d.proto)" } ?? d.suggestedRuleTarget
             print("    • [\(d.appProtocol)] \(d.displayEndpoint)  —  \(d.packetCount) pkts (\(LimenCore.formatBytes(UInt64(max(0, d.totalBytes)))))  ->  --allow \(ruleSpec)\(flag)")
+        }
+    }
+}
+
+// MARK: - `limen sandbox diff` (Container Directory Manifest & Host Baseline Diff)
+
+public struct SandboxDiffCommand: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
+        commandName: "diff",
+        abstract: "Inspect files/hashes inside a running sandbox directory or diff them against a host baseline folder.",
+        discussion: """
+        EXAMPLES:
+          limen sandbox diff agent-sbx-1 --path /tmp/work --json
+          limen sandbox diff agent-sbx-1 --path /workspace --baseline . --json
+        """
+    )
+
+    @Argument(help: "Running sandbox name/ID.")
+    var name: String
+
+    @Option(name: .long, help: "Directory or file path inside the container (default: /workspace).")
+    var path: String = "/workspace"
+
+    @Option(name: .long, help: "Optional host folder to compare against for added/modified/deleted SHA-256 diffing.")
+    var baseline: String?
+
+    @Option(name: .long, help: "Maximum files to inspect (default: 300).")
+    var maxEntries: Int = 300
+
+    @Flag(name: .long, help: "Output JSON.")
+    var json: Bool = false
+
+    public init() {}
+
+    public func run() async throws {
+        let resolvedBaseline = baseline.map { SandboxCopyCommand.resolveRelativeHostPath($0) }
+        switch AppleContainerService.diffSandboxDirectory(
+            name: name,
+            containerPath: path,
+            hostBaselinePath: resolvedBaseline,
+            maxEntries: maxEntries
+        ) {
+        case .success(let report):
+            if json {
+                try JSONOutput.printJSON(report)
+                return
+            }
+            let style = ANSIStyle.standard
+            print(style.bold(style.cyan("SANDBOX DIRECTORY DIFF — \(report.sandboxName):\(report.containerPath)")))
+            if let host = report.hostBaselinePath {
+                print("  Baseline : \(host)")
+                print("  Summary  : +\(report.addedCount) added  ~\(report.modifiedCount) modified  -\(report.deletedCount) deleted  =\(report.unchangedCount) unchanged  (symlinks=\(report.symlinkCount), exec=\(report.executableCount))")
+            } else {
+                print("  Entries  : \(report.entries.count) file(s)  (symlinks=\(report.symlinkCount), exec=\(report.executableCount))")
+            }
+            for e in report.entries where e.changeKind != .unchanged {
+                let prefix: String
+                switch e.changeKind {
+                case .added: prefix = style.green("+")
+                case .modified: prefix = style.yellow("~")
+                case .deleted: prefix = style.red("-")
+                case .unchanged: prefix = " "
+                case .containerOnly: prefix = "•"
+                }
+                let flags = [
+                    e.isSymlink ? style.red("[SYMLINK]") : nil,
+                    e.isExecutable ? style.yellow("[EXEC]") : nil,
+                ].compactMap { $0 }.joined(separator: " ")
+                let sha = e.containerSHA256.map { " sha256:\($0.prefix(12))" } ?? ""
+                let sz = e.sizeBytes.map { " (\(LimenCore.formatBytes($0)))" } ?? ""
+                print("  \(prefix) \(e.relativePath)\(sz)\(sha) \(flags)")
+            }
+        case .failure(let err):
+            if json { try SandboxCLIHelpers.printErrorJSON(err.localizedDescription) } else { fputs("Error: \(err.localizedDescription)\n", stderr) }
+            throw ExitCode.failure
         }
     }
 }

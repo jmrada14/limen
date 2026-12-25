@@ -513,6 +513,7 @@ public enum SandboxTraceEventType: String, CaseIterable, Codable, Equatable, Sen
     case exported = "export"
     case ephemeralTask = "task"
     case imageAction = "image"
+    case stageOutBlocked = "stage_out_blocked"
     case policyBlocked = "policy_blocked"
     case systemAction = "system"
 }
