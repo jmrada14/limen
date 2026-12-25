@@ -23,6 +23,10 @@ struct ProposedDefenseAction: Identifiable, Equatable {
         case shieldPort(UInt16, String)
         case suspendProcess(Int32, String)
         case scanProcess(Int32, String)
+        case quarantineSandbox(String)
+        case stopSandbox(String)
+        case allowSandboxDestination(sandboxName: String, target: String, port: UInt16?, proto: String)
+        case blockSandboxDestination(sandboxName: String, target: String, port: UInt16?, proto: String)
     }
 
     let id: String
@@ -81,7 +85,7 @@ enum AppleFMAvailability: Equatable {
     var detailText: String {
         switch self {
         case .available:
-            return "100% local on-device inference via Apple Foundation Models with 8 live defensive tools & human-approved containment playbooks."
+            return "100% local on-device inference via Apple Foundation Models with 9 live defensive tools & human-approved host + sandbox containment playbooks."
         case .unavailable(let reason):
             return reason
         }
@@ -455,22 +459,134 @@ final class LimenAIToolBridge {
 
         let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var lines: [String] = []
-        lines.append("Apple Container Runtime: \(store.containerRuntimeState.status.rawValue) | Total=\(store.sandboxes.count) | Running=\(store.runningSandboxCount) | Networks=\(store.containerNetworks.count) | PFPolicies=\(store.sandboxPolicies.count)")
+        let kernelTag = store.pfKernelStatus.map {
+            "KernelPF(populated=\($0.isAnchorPopulated),rules=\($0.loadedRules.count),tables=\($0.tables.count))"
+        } ?? "KernelPF(unverified)"
+        lines.append("Apple Container Runtime: \(store.containerRuntimeState.status.rawValue) | Total=\(store.sandboxes.count) | Running=\(store.runningSandboxCount) | Networks=\(store.containerNetworks.count) | PFPolicies=\(store.sandboxPolicies.count) | \(kernelTag)")
 
         let matching = store.sandboxes.filter { s in
             q.isEmpty || s.id.lowercased().contains(q) || (s.agentId?.lowercased().contains(q) ?? false) || (s.preset?.lowercased().contains(q) ?? false)
         }
         for s in matching.prefix(8) {
             let pol = store.sandboxPolicies[s.id]
-            let polTag = pol.map { " fw=\($0.egressMode.rawValue)(lanBlock=\($0.blockPrivateLAN),rules=\($0.rules.count))" } ?? ""
+            let rulesPreview = pol?.rules.prefix(4).map { "\($0.action.rawValue):\($0.displayTarget)" }.joined(separator: ",") ?? ""
+            let polTag = pol.map {
+                " fw=\($0.egressMode.rawValue)(lanBlock=\($0.blockPrivateLAN),autoQ=\($0.autoQuarantineOnThreat),rules=[\(rulesPreview)])"
+            } ?? " fw=none"
+            let ttlTag = s.remainingTTLSeconds().map { rem in
+                rem <= 0 ? " ttl=EXPIRED" : " ttl=\(AppleContainerService.formatTTLDuration(rem))"
+            } ?? ""
             let portsTag = s.publishedPorts.isEmpty ? "" : " ports=[\(s.publishedPorts.joined(separator: ","))]"
-            lines.append("- \(s.id) [\(s.status)] preset=\(s.preset ?? "-") agent=\(s.agentId ?? "-") ip=\(s.ipAddress ?? "-") net=\(s.networkName ?? "-") ro=\(s.readOnlyRootFS)\(portsTag)\(polTag)")
+            lines.append("- \(s.id) [\(s.status)] preset=\(s.preset ?? "-") agent=\(s.agentId ?? "-") ip=\(s.ipAddress ?? "-") net=\(s.networkName ?? "-") ro=\(s.readOnlyRootFS)\(ttlTag)\(portsTag)\(polTag)")
+
+            if s.isRunning {
+                if s.ipAddress != nil && pol?.egressMode != .quarantined {
+                    onProposeAction?(ProposedDefenseAction(
+                        id: "quarantine-sbx-\(s.id)",
+                        label: "Quarantine \(s.id) (PF)",
+                        detail: "Drop all traffic to/from sandbox '\(s.id)' (\(s.ipAddress ?? "vmnet")) in PF anchor \(FirewallContainmentService.pfAnchorName).",
+                        icon: "flame.fill",
+                        kind: .quarantineSandbox(s.id)
+                    ))
+                }
+                onProposeAction?(ProposedDefenseAction(
+                    id: "stop-sbx-\(s.id)",
+                    label: "Stop \(s.id) VM",
+                    detail: "Gracefully stop Apple Container VM '\(s.id)'.",
+                    icon: "stop.circle",
+                    kind: .stopSandbox(s.id)
+                ))
+            }
+        }
+        if let audit = store.lastStageOutAudit {
+            lines.append("Last NEON Stage-Out Gate: passed=\(audit.passed), files=\(audit.scannedFileCount), threats=\(audit.threatFindings.count), symlinks=\(audit.blockedSymlinks.count)")
         }
         let recentTraces = store.sandboxTraces.filter { q.isEmpty || $0.sandboxName.lowercased().contains(q) }.prefix(4)
         if !recentTraces.isEmpty {
             lines.append("Recent Traces:")
             for ev in recentTraces {
                 lines.append("- [\(ev.eventType.rawValue)] \(ev.sandboxName): \(ev.summary.prefix(80))")
+            }
+        }
+        return Self.clamp(lines.joined(separator: "\n"))
+    }
+
+    func inspectSandboxTraffic(sandboxQuery: String) async -> String {
+        onToolCall?("inspect_sandbox_traffic")
+        guard let store = desktopStore else { return "Telemetry store unavailable." }
+        let packets = packetStore?.allPackets ?? []
+        guard !packets.isEmpty else {
+            return "No live or loaded packet capture available yet. Start Glass-Box capture in Agent Sandboxes (⌘0) or Packet Analyzer (⌘6) first."
+        }
+
+        let q = sandboxQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targets = store.sandboxes.filter { s in
+            guard s.ipAddress != nil else { return false }
+            return q.isEmpty || s.id.lowercased().contains(q) || (s.ipAddress?.lowercased() == q)
+        }
+
+        guard !targets.isEmpty else {
+            return q.isEmpty
+                ? "No running sandboxes with a vmnet IP to correlate against \(packets.count) captured packets."
+                : "No running sandbox with a vmnet IP matched '\(sandboxQuery)'."
+        }
+
+        var lines: [String] = []
+        for s in targets.prefix(4) {
+            guard let ip = s.ipAddress else { continue }
+            let summary = SandboxTrafficInspector.analyze(
+                packets: packets,
+                forVMIP: ip,
+                gatewayIP: s.gateway,
+                resolvedHostnames: store.resolvedHostnames
+            )
+            lines.append("Sandbox \(s.id) (VM \(ip)): \(summary.totalPackets) pkts, \(LimenCore.formatBytes(UInt64(max(0, summary.totalBytes))))")
+            if summary.shouldAutoQuarantine, let reason = summary.autoQuarantineReason {
+                lines.append("  ALERT AUTO-QUARANTINE TRIGGER: \(reason)")
+                onProposeAction?(ProposedDefenseAction(
+                    id: "quarantine-sbx-\(s.id)",
+                    label: "Quarantine \(s.id) (PF)",
+                    detail: "Quarantine VM \(ip) in PF due to threat trigger: \(reason)",
+                    icon: "flame.fill",
+                    kind: .quarantineSandbox(s.id)
+                ))
+            }
+            if summary.destinations.isEmpty {
+                lines.append("  No external destinations observed in current capture.")
+            } else {
+                for dest in summary.destinations.prefix(6) {
+                    let ja3Tag = dest.ja3.map { " ja3=\($0.prefix(12))" } ?? ""
+                    let flagTag = dest.isThreatFlagged ? " [THREAT: \(dest.threatReason ?? "flagged")]" : ""
+                    lines.append("  - [\(dest.appProtocol)] \(dest.displayEndpoint) (\(dest.packetCount) pkts)\(ja3Tag)\(flagTag)")
+
+                    if dest.isThreatFlagged {
+                        onProposeAction?(ProposedDefenseAction(
+                            id: "sbx-block-\(s.id)-\(dest.id)",
+                            label: "Block \(dest.suggestedRuleTarget) in \(s.id)",
+                            detail: "Add PF egress BLOCK rule for \(dest.displayEndpoint) on sandbox '\(s.id)'.",
+                            icon: "hand.raised.fill",
+                            kind: .blockSandboxDestination(
+                                sandboxName: s.id,
+                                target: dest.suggestedRuleTarget,
+                                port: dest.port,
+                                proto: dest.proto
+                            )
+                        ))
+                    } else {
+                        onProposeAction?(ProposedDefenseAction(
+                            id: "sbx-allow-\(s.id)-\(dest.id)",
+                            label: "Allow \(dest.suggestedRuleTarget) in \(s.id)",
+                            detail: "Learn PF allowlist rule for \(dest.displayEndpoint) on sandbox '\(s.id)'.",
+                            icon: "checkmark.shield",
+                            kind: .allowSandboxDestination(
+                                sandboxName: s.id,
+                                target: dest.suggestedRuleTarget,
+                                port: dest.port,
+                                proto: dest.proto
+                            )
+                        ))
+                    }
+                }
             }
         }
         return Self.clamp(lines.joined(separator: "\n"))
@@ -600,7 +716,7 @@ private struct ScanProcessIOCsTool: Tool {
 
 private struct InspectSandboxesTool: Tool {
     let name = "inspect_sandboxes"
-    let description = "Inspect native Apple Container runtime status, active AI agent sandboxes (preset, agent ID, vmnet IP, RO rootfs, limits), and recent sandbox trace events."
+    let description = "Inspect native Apple Container runtime status, active AI agent sandboxes (preset, agent ID, vmnet IP, RO rootfs, TTL lease, per-sandbox PF firewall policies, kernel PF verification, NEON stage-out audit), and recent sandbox trace events."
     let bridge: LimenAIToolBridge
 
     @Generable
@@ -611,6 +727,22 @@ private struct InspectSandboxesTool: Tool {
 
     @concurrent func call(arguments: Arguments) async throws -> String {
         await bridge.inspectSandboxes(filter: arguments.filter)
+    }
+}
+
+private struct InspectSandboxTrafficTool: Tool {
+    let name = "inspect_sandbox_traffic"
+    let description = "Inspect Glass-Box captured network traffic for running sandbox VMs: DNS queries, TLS SNI hostnames, JA3 fingerprints, HTTP hosts, NIDS/Threat Intel auto-quarantine triggers, and candidate PF allowlist/block rules."
+    let bridge: LimenAIToolBridge
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Optional sandbox name or VM IP filter; empty string to analyze all running sandboxes")
+        var sandboxQuery: String
+    }
+
+    @concurrent func call(arguments: Arguments) async throws -> String {
+        await bridge.inspectSandboxTraffic(sandboxQuery: arguments.sandboxQuery)
     }
 }
 #endif
@@ -632,7 +764,7 @@ final class LimenAIAssistant: ObservableObject {
 
     private static let systemInstructions = """
     You are Limen AI, a concise defensive network security assistant running locally on macOS Apple Silicon.
-    You have 8 live read-only local tools:
+    You have 9 live read-only local tools:
     - inspect_process (PID or name -> ancestry, code signature, SHA-256, sockets)
     - inspect_port (port number or 0 for all LAN-exposed listening ports)
     - query_connections (filter by process/IP/host/port or empty for top external)
@@ -640,8 +772,9 @@ final class LimenAIAssistant: ObservableObject {
     - inspect_host_security ('hardening', 'persistence', 'baseline', or 'all')
     - inspect_active_defense ('nids', 'intel', 'privacy', 'fim', 'logs', or 'all')
     - scan_process_iocs (PID or name -> NEON signature scan, SHA-256 intel, risky entitlements)
-    - inspect_sandboxes (filter or empty -> Apple Container runtime, agent VMs, vmnet IPs & trace ledger)
-    Always call the relevant tool when asked about a specific PID, process, port, connection, packet filter, hardening control, LaunchAgent/Daemon, NIDS alert, FIM event, IOC scan, or agent sandbox.
+    - inspect_sandboxes (filter or empty -> Apple Container runtime, agent VMs, TTL leases, per-sandbox PF rules, kernel PF state & trace ledger)
+    - inspect_sandbox_traffic (sandbox name/IP or empty -> Glass-Box VM DNS/TLS-SNI/JA3 destinations, threat triggers & PF rule candidates)
+    Always call the relevant tool when asked about a specific PID, process, port, connection, packet filter, hardening control, LaunchAgent/Daemon, NIDS alert, FIM event, IOC scan, agent sandbox, or sandbox VM traffic.
     Rules:
     - Be concise, accurate, and actionable. Only cite facts returned in the snapshot or tool output.
     - Distinguish localhost-only from LAN-exposed ports and Apple-signed services from unsigned/ad-hoc binaries.
@@ -649,6 +782,8 @@ final class LimenAIAssistant: ObservableObject {
     """
 
     static let quickPrompts: [(title: String, icon: String, prompt: String)] = [
+        ("Audit sandboxes & PF rules", "cube.transparent", "Audit my Apple Container agent sandboxes, their PF firewall policies, kernel PF verification status, TTL leases, and recent traces."),
+        ("Review sandbox VM traffic", "network.badge.shield.half.filled", "Inspect Glass-Box captured traffic for any running sandbox VMs, flag risky JA3/DNS/IOC destinations, and suggest PF allow or block rules."),
         ("Audit LAN-exposed ports", "lock.open.display", "Audit my LAN-exposed listening ports. Which are normal macOS services vs. worth investigating?"),
         ("Check Active Defense & NIDS", "shield.checkered", "Inspect active defense status: PF rules, NIDS findings, Threat Intel hits, FIM mutations, mic/camera privacy, and Unified Log alerts."),
         ("Audit host hardening & persistence", "checkmark.shield", "Audit my macOS host hardening controls and LaunchAgent/Daemon persistence items."),
@@ -718,6 +853,7 @@ final class LimenAIAssistant: ObservableObject {
             InspectActiveDefenseTool(bridge: toolBridge),
             ScanProcessIOCsTool(bridge: toolBridge),
             InspectSandboxesTool(bridge: toolBridge),
+            InspectSandboxTrafficTool(bridge: toolBridge),
         ]
     }
 
@@ -884,7 +1020,9 @@ final class LimenAIAssistant: ObservableObject {
         packetStore: PacketAnalyzerStore
     ) -> String {
         var lines: [String] = []
-        lines.append("Score: \(desktopStore.defensiveScore)/100 | Procs: \(desktopStore.processes.count) | Listening: \(desktopStore.listeningPortCount) | External: \(desktopStore.externalConnectionCount) | Drifts: \(desktopStore.baselineDrifts.count) | Sandboxes: \(desktopStore.runningSandboxCount)/\(desktopStore.sandboxes.count)")
+        let sbxPFCount = desktopStore.sandboxPolicies.values.filter(\.hasActiveRestrictions).count
+        let expiredTTLCount = desktopStore.sandboxes.filter { $0.isTTLExpired() }.count
+        lines.append("Score: \(desktopStore.defensiveScore)/100 | Procs: \(desktopStore.processes.count) | Listening: \(desktopStore.listeningPortCount) | External: \(desktopStore.externalConnectionCount) | Drifts: \(desktopStore.baselineDrifts.count) | Sandboxes: \(desktopStore.runningSandboxCount)/\(desktopStore.sandboxes.count) (PFPolicies=\(sbxPFCount), ExpiredTTL=\(expiredTTLCount))")
         if let hardening = desktopStore.hardeningReport {
             lines.append("Hardening: \(hardening.score)/100 (\(hardening.passingCount) pass, \(hardening.warningCount) warn, \(hardening.failingCount) fail)")
         }

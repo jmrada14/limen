@@ -25,7 +25,7 @@ struct AIAssistantView: View {
                 )
                 StatusPill(text: "LOCAL TELEMETRY", color: .cyan)
                 if assistant.availability.isAvailable {
-                    StatusPill(text: "7 LIVE TOOLS", color: .purple)
+                    StatusPill(text: "9 LIVE TOOLS", color: .purple)
                 }
                 if !packetStore.allPackets.isEmpty {
                     StatusPill(text: "PCAP (\(packetStore.allPackets.count) PKTS)", color: .indigo)
@@ -345,6 +345,74 @@ struct AIAssistantView: View {
                     actionFeedback = "IOC Scan complete: risk \(report.riskScore)/100 (\(report.matchedSignatures.count) signature hit(s))."
                 }
             }
+        case .quarantineSandbox(let sandboxName):
+            if let inst = desktopStore.sandboxes.first(where: { $0.id == sandboxName }) {
+                desktopStore.quarantineAgentSandbox(instance: inst)
+                actionFeedback = "Prepared PF quarantine for sandbox '\(sandboxName)'."
+            } else {
+                actionFeedback = "Sandbox '\(sandboxName)' is no longer running."
+            }
+        case .stopSandbox(let sandboxName):
+            Task {
+                actionFeedback = await desktopStore.stopAgentSandbox(name: sandboxName)
+            }
+        case .allowSandboxDestination(let sandboxName, let target, let port, let proto):
+            Task {
+                actionFeedback = await learnSandboxRuleFromAI(
+                    sandboxName: sandboxName,
+                    action: .allow,
+                    target: target,
+                    port: port,
+                    proto: proto
+                )
+            }
+        case .blockSandboxDestination(let sandboxName, let target, let port, let proto):
+            Task {
+                actionFeedback = await learnSandboxRuleFromAI(
+                    sandboxName: sandboxName,
+                    action: .block,
+                    target: target,
+                    port: port,
+                    proto: proto
+                )
+            }
         }
+    }
+
+    private func learnSandboxRuleFromAI(
+        sandboxName: String,
+        action: SandboxRuleAction,
+        target: String,
+        port: UInt16?,
+        proto: String
+    ) async -> String {
+        let inst = desktopStore.sandboxes.first(where: { $0.id == sandboxName })
+        var policy = desktopStore.sandboxPolicies[sandboxName] ?? SandboxNetworkPolicy(
+            sandboxName: sandboxName,
+            vmIPAddress: inst?.ipAddress,
+            gatewayIP: inst?.gateway,
+            egressMode: action == .allow ? .allowlist : .unrestricted,
+            blockPrivateLAN: true,
+            allowDNS: true
+        )
+        let normProto = (proto == "tcp" || proto == "udp") ? proto : "any"
+        let rule = SandboxNetworkRule(
+            action: action,
+            direction: .egress,
+            target: target,
+            port: port,
+            proto: normProto,
+            note: "Approved from Limen AI Glass-Box playbook"
+        )
+        let duplicate = policy.rules.contains {
+            $0.action == rule.action
+                && $0.target.lowercased() == rule.target.lowercased()
+                && $0.port == rule.port
+                && $0.proto.lowercased() == rule.proto.lowercased()
+        }
+        if !duplicate {
+            policy.rules.append(rule)
+        }
+        return await desktopStore.saveSandboxNetworkPolicy(policy, applyPF: false)
     }
 }
