@@ -667,4 +667,20 @@ final class AgentSandboxTests: XCTestCase {
         let evilReport = try AppleContainerService.validateProjectSpec(at: specFile.path).get()
         XCTAssertFalse(evilReport.valid, "Malicious spec mounting ~/.ssh must fail validation!")
     }
+
+    func testFastExitingSubprocessExitCodeWithoutECHILDRace() throws {
+        #if os(macOS)
+        // Regression test: Foundation.Process installs its own internal wait4/SIGCHLD reaper on Darwin.
+        // Fast-exiting binaries (/usr/bin/true, /usr/bin/false, `container system status`) must never return -1 due to ECHILD.
+        for _ in 0..<25 {
+            let ok = AppleContainerService.runCommand(executable: "/usr/bin/true", arguments: [], timeoutSeconds: 5.0)
+            XCTAssertEqual(ok.exitCode, 0, "Fast-exiting /usr/bin/true returned \(ok.exitCode)")
+            XCTAssertFalse(ok.timedOut)
+
+            let fail = AppleContainerService.runCommand(executable: "/usr/bin/false", arguments: [], timeoutSeconds: 5.0)
+            XCTAssertEqual(fail.exitCode, 1, "Fast-exiting /usr/bin/false returned \(fail.exitCode)")
+            XCTAssertFalse(fail.timedOut)
+        }
+        #endif
+    }
 }

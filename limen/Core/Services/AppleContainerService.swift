@@ -1305,7 +1305,7 @@ public enum AppleContainerService {
         }
     }
 
-    // MARK: - Subprocess Execution (Non-Blocking waitpid, Explicit PATH)
+    // MARK: - Subprocess Execution (Non-Blocking Poll, Explicit PATH)
 
     struct CommandOutput {
         let exitCode: Int32
@@ -1381,14 +1381,9 @@ public enum AppleContainerService {
         for _ in 0..<maxTicks {
             drain(outFD, into: &outData)
             drain(errFD, into: &errData)
-            var status: Int32 = 0
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid {
+            if !proc.isRunning {
                 exited = true
-                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
-                break
-            } else if rc < 0 && errno == ECHILD {
-                exited = true
+                exitCode = (proc.terminationReason == .exit) ? proc.terminationStatus : -1
                 break
             }
             usleep(10_000)
@@ -1397,10 +1392,8 @@ public enum AppleContainerService {
         if !exited {
             timedOut = true
             kill(pid, SIGKILL)
-            var status: Int32 = 0
             for _ in 0..<20 {
-                let rc = waitpid(pid, &status, WNOHANG)
-                if rc == pid || (rc < 0 && errno == ECHILD) { break }
+                if !proc.isRunning { break }
                 usleep(10_000)
             }
         }
@@ -1750,6 +1743,13 @@ public enum AppleContainerService {
 
         guard let bin = locateBinary() else {
             return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
+        }
+
+        let runtimeState = detectRuntime()
+        if runtimeState.status == .serviceStopped {
+            if case .failure(let startErr) = startSystemService(enableKernelInstall: true) {
+                return .failure(startErr)
+            }
         }
 
         if config.networkMode == .internalOnly {

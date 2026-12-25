@@ -184,9 +184,7 @@ public enum UnifiedLogSecurityMonitor {
                     break
                 }
             }
-            var status: Int32 = 0
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid || (rc < 0 && errno == ECHILD) {
+            if !proc.isRunning {
                 exited = true
                 break
             }
@@ -195,10 +193,8 @@ public enum UnifiedLogSecurityMonitor {
 
         if !exited {
             kill(pid, SIGKILL)
-            var status: Int32 = 0
             for _ in 0..<10 {
-                let rc = waitpid(pid, &status, WNOHANG)
-                if rc == pid || (rc < 0 && errno == ECHILD) { break }
+                if !proc.isRunning { break }
                 usleep(10_000)
             }
         }

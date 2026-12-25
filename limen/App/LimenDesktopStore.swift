@@ -92,7 +92,7 @@ struct SandboxCreatorDraft: Equatable {
     var rosetta: Bool = false
     var forwardSSH: Bool = false
     var autoRemove: Bool = false
-    var workdir: String = "/workspace"
+    var workdir: String = "/"
     var mounts: [SandboxMount] = []
     var ports: [SandboxPortPublish] = []
     var sockets: [SandboxSocketPublish] = []

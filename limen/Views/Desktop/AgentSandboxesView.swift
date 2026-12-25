@@ -125,10 +125,23 @@ struct AgentSandboxesView: View {
             autoRemove: d.autoRemove,
             ttlSeconds: d.ttlMinutes > 0 ? d.ttlMinutes * 60 : nil
         )
-        if cfg.workdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedWorkdir = cfg.workdir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasWorkspaceMount = d.mounts.contains(where: {
+            $0.containerPath == "/workspace" || $0.containerPath.hasPrefix("/workspace/")
+        })
+        if trimmedWorkdir.isEmpty || (trimmedWorkdir == "/workspace" && !hasWorkspaceMount && d.readOnlyRootFS) {
             cfg.workdir = d.mounts.first?.containerPath ?? "/"
         }
         return cfg
+    }
+
+    private var canLaunchSandboxFromRuntime: Bool {
+        switch store.containerRuntimeState.status {
+        case .ready, .serviceStopped:
+            return true
+        case .notInstalled, .unsupportedPlatform:
+            return false
+        }
     }
 
     private var draftInitialPolicy: SandboxNetworkPolicy? {
@@ -1114,6 +1127,16 @@ struct AgentSandboxesView: View {
                             .foregroundStyle(.green)
                     }
 
+                    if store.containerRuntimeState.status == .serviceStopped {
+                        Label("Apple Container daemon is currently stopped — clicking Create & Start Sandbox will automatically start the daemon first.", systemImage: "bolt.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if !canLaunchSandboxFromRuntime {
+                        Label(store.containerRuntimeState.detail, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
                     Text(draftPreviewCommand)
                         .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
@@ -1180,19 +1203,21 @@ struct AgentSandboxesView: View {
                             Text("Create Only")
                         }
                         .buttonStyle(.bordered)
-                        .disabled(draftValidationError != nil || !store.containerRuntimeState.isReady || store.isPerformingSandboxAction)
+                        .disabled(draftValidationError != nil || !canLaunchSandboxFromRuntime || store.isPerformingSandboxAction)
 
                         Button {
                             launchDraft(startImmediately: true)
                         } label: {
                             if store.isPerformingSandboxAction {
                                 ProgressView().controlSize(.small)
+                            } else if store.containerRuntimeState.status == .serviceStopped {
+                                Label("Start Service & Launch Sandbox", systemImage: "bolt.horizontal.circle.fill")
                             } else {
                                 Label("Create & Start Sandbox", systemImage: "play.circle.fill")
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(draftValidationError != nil || !store.containerRuntimeState.isReady || store.isPerformingSandboxAction)
+                        .disabled(draftValidationError != nil || !canLaunchSandboxFromRuntime || store.isPerformingSandboxAction)
                     }
                 }
             }
@@ -1300,6 +1325,7 @@ struct AgentSandboxesView: View {
         if preset == .airgapped {
             store.sandboxDraft.mounts = []
         }
+        store.sandboxDraft.workdir = store.sandboxDraft.mounts.first?.containerPath ?? "/"
     }
 
     private func chooseWorkspaceFolder() {
@@ -1311,6 +1337,9 @@ struct AgentSandboxesView: View {
         if panel.runModal() == .OK, let url = panel.url {
             let readOnly = (store.sandboxDraft.preset != .workspaceRW)
             store.sandboxDraft.mounts.append(SandboxMount(hostPath: url.path, containerPath: "/workspace", readOnly: readOnly))
+            if store.sandboxDraft.workdir == "/" || store.sandboxDraft.workdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                store.sandboxDraft.workdir = "/workspace"
+            }
         }
     }
 

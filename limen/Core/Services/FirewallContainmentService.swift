@@ -258,13 +258,9 @@ public enum FirewallContainmentService {
         proc.standardError = FileHandle.nullDevice
         guard (try? proc.run()) != nil else { return false }
         let pid = proc.processIdentifier
-        var status: Int32 = 0
         for _ in 0..<40 {
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid {
-                return (status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0
-            } else if rc < 0 && errno == ECHILD {
-                return false
+            if !proc.isRunning {
+                return proc.terminationReason == .exit && proc.terminationStatus == 0
             }
             usleep(10_000)
         }
@@ -367,14 +363,9 @@ public enum FirewallContainmentService {
                     break
                 }
             }
-            var status: Int32 = 0
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid {
+            if !proc.isRunning {
                 exited = true
-                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
-                break
-            } else if rc < 0 && errno == ECHILD {
-                exited = true
+                exitCode = (proc.terminationReason == .exit) ? proc.terminationStatus : -1
                 break
             }
             usleep(10_000)
@@ -382,10 +373,8 @@ public enum FirewallContainmentService {
 
         if !exited {
             kill(pid, SIGKILL)
-            var status: Int32 = 0
             for _ in 0..<10 {
-                let rc = waitpid(pid, &status, WNOHANG)
-                if rc == pid || (rc < 0 && errno == ECHILD) { break }
+                if !proc.isRunning { break }
                 usleep(10_000)
             }
         }
@@ -507,18 +496,19 @@ public enum FirewallContainmentService {
             }
         }
 
+        var exited = false
         for _ in 0..<200 {
             drain(outFD, into: &outData)
             drain(errFD, into: &errData)
-            var status: Int32 = 0
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid {
-                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
-                break
-            } else if rc < 0 && errno == ECHILD {
+            if !proc.isRunning {
+                exited = true
+                exitCode = (proc.terminationReason == .exit) ? proc.terminationStatus : -1
                 break
             }
             usleep(10_000)
+        }
+        if !exited {
+            kill(pid, SIGKILL)
         }
         drain(outFD, into: &outData)
         drain(errFD, into: &errData)
@@ -621,17 +611,18 @@ public enum FirewallContainmentService {
         try? stdinPipe.fileHandleForWriting.close()
 
         let pid = proc.processIdentifier
-        var status: Int32 = 0
+        var exited = false
         var exitCode: Int32 = -1
         for _ in 0..<200 {
-            let rc = waitpid(pid, &status, WNOHANG)
-            if rc == pid {
-                exitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : -1
-                break
-            } else if rc < 0 && errno == ECHILD {
+            if !proc.isRunning {
+                exited = true
+                exitCode = (proc.terminationReason == .exit) ? proc.terminationStatus : -1
                 break
             }
             usleep(10_000)
+        }
+        if !exited {
+            kill(pid, SIGKILL)
         }
         if exitCode == 0 {
             return .success("Refreshed \(cmds.count) dynamic PF domain table(s) in \(pfAnchorName).")
