@@ -43,6 +43,10 @@ public struct SandboxCommand: AsyncParsableCommand {
         subcommands: [
             SandboxSystemCommand.self,
             SandboxPresetsCommand.self,
+            SandboxInitCommand.self,
+            SandboxValidateCommand.self,
+            SandboxUpCommand.self,
+            SandboxDownCommand.self,
             SandboxRunCommand.self,
             SandboxListCommand.self,
             SandboxInspectCommand.self,
@@ -52,6 +56,7 @@ public struct SandboxCommand: AsyncParsableCommand {
             SandboxStartCommand.self,
             SandboxStopCommand.self,
             SandboxRemoveCommand.self,
+            SandboxReapCommand.self,
             SandboxQuarantineCommand.self,
             SandboxCopyCommand.self,
             SandboxDiffCommand.self,
@@ -340,6 +345,9 @@ public struct SandboxRunCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Remove container automatically after stop (--rm).")
     var rm: Bool = false
 
+    @Option(name: .long, help: "Auto-expire TTL lease after which the sandbox is reaped (e.g. 30m, 2h, 900s).")
+    var ttl: String?
+
     @Flag(name: .long, help: "Create the container without starting it immediately.")
     var createOnly: Bool = false
 
@@ -476,6 +484,9 @@ public struct SandboxRunCommand: AsyncParsableCommand {
         if rosetta { config.rosetta = true }
         if ssh { config.forwardSSHAgent = true }
         if rm { config.autoRemove = true }
+        if let ttl {
+            config.ttlSeconds = try AppleContainerService.parseTTLDuration(ttl).get()
+        }
 
         let cleanedCmd = command.first == "--" ? Array(command.dropFirst()) : command
         if !cleanedCmd.isEmpty {

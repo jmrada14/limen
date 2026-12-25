@@ -599,4 +599,72 @@ final class AgentSandboxTests: XCTestCase {
         XCTAssertEqual(diff.deletedCount, 1)
         XCTAssertEqual(diff.unchangedCount, 1)
     }
+
+    func testDeclarativeProjectSpecAndTTLLeaseExpiration() throws {
+        // 1. Human-friendly TTL parsing & label generation
+        XCTAssertEqual(try AppleContainerService.parseTTLDuration("30m").get(), 1800)
+        XCTAssertEqual(try AppleContainerService.parseTTLDuration("2h").get(), 7200)
+        if case .success = AppleContainerService.parseTTLDuration("5s") {
+            XCTFail("Expected TTL < 30s to fail validation.")
+        }
+
+        let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+        var cfg = AgentSandboxConfig.fromPreset(.airgapped, name: "ttl-sbx", image: "alpine:latest")
+        cfg.ttlSeconds = 900
+        let args = try AppleContainerService.buildContainerArguments(for: cfg, startImmediately: true, referenceNow: fixedNow)
+        XCTAssertTrue(args.contains("com.limen.ttl_seconds=900"))
+        XCTAssertTrue(args.contains("com.limen.expires_at_epoch=1750000900"))
+
+        let inst = AgentSandboxInstance(
+            id: "ttl-sbx",
+            status: "running",
+            image: "alpine:latest",
+            cpus: 2,
+            memoryBytes: 1024 * 1024 * 1024,
+            isLimenManaged: true,
+            ttlSeconds: 900,
+            expiresAtEpoch: 1_750_000_900
+        )
+        XCTAssertFalse(inst.isTTLExpired(at: fixedNow.addingTimeInterval(600)))
+        XCTAssertEqual(inst.remainingTTLSeconds(at: fixedNow.addingTimeInterval(600)), 300)
+        XCTAssertTrue(inst.isTTLExpired(at: fixedNow.addingTimeInterval(901)))
+
+        // 2. Declarative `limen-sandbox.json` validation & relative workspace resolution
+        let fm = FileManager.default
+        let repoDir = fm.temporaryDirectory.appendingPathComponent("limen-spec-repo-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: repoDir) }
+
+        let specFile = repoDir.appendingPathComponent(SandboxProjectSpec.defaultFileName)
+        let validCfg = AgentSandboxConfig.fromPreset(.workspaceRO, name: "repo-review", image: "python:3.12-slim", workspacePath: ".")
+        let validPol = SandboxNetworkPolicy(
+            sandboxName: "repo-review",
+            egressMode: .allowlist,
+            blockPrivateLAN: true,
+            allowDNS: true,
+            rules: [SandboxNetworkRule(action: .allow, direction: .egress, target: "1.1.1.1", port: 443, proto: "tcp")]
+        )
+        let validSpec = SandboxProjectSpec(
+            name: "repo-review",
+            summary: "Deterministic project sandbox",
+            ttl: "45m",
+            config: validCfg,
+            networkPolicy: validPol
+        )
+        _ = try AppleContainerService.saveProjectSpec(validSpec, to: specFile.path, overwrite: true).get()
+
+        let report = try AppleContainerService.validateProjectSpec(at: specFile.path).get()
+        XCTAssertTrue(report.valid, "Issues: \(report.issues)")
+        XCTAssertEqual(report.ttlSeconds, 2700)
+        XCTAssertEqual(report.resolvedMounts.count, 1)
+        XCTAssertTrue(report.resolvedMounts[0].contains(":/workspace:ro"))
+
+        // 3. Malicious repo `limen-sandbox.json` attempting to mount `~/.ssh` is rejected!
+        var evilCfg = validCfg
+        evilCfg.mounts = [SandboxMount(hostPath: "~/.ssh", containerPath: "/workspace", readOnly: true)]
+        let evilSpec = SandboxProjectSpec(name: "evil-repo", config: evilCfg)
+        _ = try AppleContainerService.saveProjectSpec(evilSpec, to: specFile.path, overwrite: true).get()
+        let evilReport = try AppleContainerService.validateProjectSpec(at: specFile.path).get()
+        XCTAssertFalse(evilReport.valid, "Malicious spec mounting ~/.ssh must fail validation!")
+    }
 }

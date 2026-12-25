@@ -41,6 +41,14 @@ struct AgentSandboxesView: View {
 
     private static let quickImages = ["alpine:latest", "ubuntu:24.04", "python:3.12-slim", "node:22-slim"]
     private static let memoryChoices = [512, 1024, 2048, 4096, 8192, 16384]
+    private static let ttlChoicesMinutes: [(label: String, minutes: Int)] = [
+        ("No Expiration", 0),
+        ("15 min", 15),
+        ("30 min", 30),
+        ("1 hour", 60),
+        ("4 hours", 240),
+        ("12 hours", 720),
+    ]
     private static let quickPortPresets: [(label: String, host: UInt16, container: UInt16)] = [
         ("8080→80", 8080, 80),
         ("3000→3000", 3000, 3000),
@@ -114,7 +122,8 @@ struct AgentSandboxesView: View {
             initProcess: d.initProcess,
             rosetta: d.rosetta,
             forwardSSHAgent: d.forwardSSH,
-            autoRemove: d.autoRemove
+            autoRemove: d.autoRemove,
+            ttlSeconds: d.ttlMinutes > 0 ? d.ttlMinutes * 60 : nil
         )
         if cfg.workdir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cfg.workdir = d.mounts.first?.containerPath ?? "/"
@@ -296,6 +305,25 @@ struct AgentSandboxesView: View {
             }
 
             Button {
+                launchFromSpecFilePanel()
+            } label: {
+                Label("Launch Spec…", systemImage: "doc.badge.gearshape")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!store.containerRuntimeState.isReady || store.isPerformingSandboxAction)
+
+            if store.sandboxes.contains(where: { $0.expiresAtEpoch != nil }) {
+                Button {
+                    Task { actionFeedback = await store.reapExpiredAgentSandboxes() }
+                } label: {
+                    Label("Reap Expired", systemImage: "hourglass.bottomhalf.filled")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Button {
                 exportAuditJSON()
             } label: {
                 Label("Export Audit", systemImage: "square.and.arrow.up")
@@ -412,6 +440,12 @@ struct AgentSandboxesView: View {
                                     .fontWeight(.semibold)
                                     .lineLimit(1)
                                 Spacer()
+                                if let rem = s.remainingTTLSeconds() {
+                                    StatusPill(
+                                        text: rem <= 0 ? "TTL EXPIRED" : "TTL \(AppleContainerService.formatTTLDuration(rem))",
+                                        color: rem <= 0 ? .red : .orange
+                                    )
+                                }
                                 if s.isLimenManaged {
                                     StatusPill(text: "MANAGED", color: .blue)
                                 }
@@ -468,6 +502,12 @@ struct AgentSandboxesView: View {
                         StatusPill(
                             text: "PF: \(pol.egressMode.title.uppercased())",
                             color: pol.egressMode == .quarantined ? .red : .teal
+                        )
+                    }
+                    if let rem = s.remainingTTLSeconds() {
+                        StatusPill(
+                            text: rem <= 0 ? "TTL EXPIRED" : "TTL \(AppleContainerService.formatTTLDuration(rem)) LEFT",
+                            color: rem <= 0 ? .red : .orange
                         )
                     }
                     Spacer()
@@ -812,6 +852,12 @@ struct AgentSandboxesView: View {
                                     }
                                 }
                                 .frame(width: 140)
+                                Picker("Auto-TTL", selection: $store.sandboxDraft.ttlMinutes) {
+                                    ForEach(Self.ttlChoicesMinutes, id: \.minutes) { opt in
+                                        Text(opt.label).tag(opt.minutes)
+                                    }
+                                }
+                                .frame(width: 175)
                             }
                         }
                     }
@@ -1086,6 +1132,23 @@ struct AgentSandboxesView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
+                        Button {
+                            importSpecFilePanel()
+                        } label: {
+                            Label("Import Spec…", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            exportSpecFilePanel()
+                        } label: {
+                            Label("Export Spec…", systemImage: "doc.badge.arrow.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(draftValidationError != nil)
+
                         TextField("Profile name (e.g. python-reviewer)", text: $saveProfileName)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 200)
@@ -1346,17 +1409,57 @@ struct AgentSandboxesView: View {
         }
     }
 
+    private func importSpecFilePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "Import Spec"
+        if panel.runModal() == .OK, let url = panel.url {
+            actionFeedback = store.importProjectSpecToDraft(from: url.path)
+        }
+    }
+
+    private func exportSpecFilePanel() {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = SandboxProjectSpec.defaultFileName
+        if panel.runModal() == .OK, let url = panel.url {
+            actionFeedback = store.exportCurrentDraftAsProjectSpec(
+                to: url.path,
+                config: draftConfig,
+                policy: draftInitialPolicy
+            )
+        }
+    }
+
+    private func launchFromSpecFilePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "Launch Sandbox Spec"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                actionFeedback = await store.launchProjectSpecFromFile(at: url.path)
+            }
+        }
+    }
+
     private func color(for type: SandboxTraceEventType) -> Color {
         switch type {
         case .created, .started: return .green
         case .exec: return .blue
-        case .stopped: return .secondary
+        case .stopped, .ttlExpired: return .secondary
         case .deleted: return .orange
         case .pfQuarantined, .policyBlocked, .stageOutBlocked: return .red
         case .pfReleased: return .teal
         case .autoQuarantined: return .red
         case .networkPolicyUpdated, .networkAction: return .indigo
-        case .fileCopy, .committed, .exported, .ephemeralTask, .imageAction: return .cyan
+        case .fileCopy, .committed, .exported, .ephemeralTask, .imageAction, .specAction: return .cyan
         case .systemAction: return .purple
         }
     }

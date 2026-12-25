@@ -171,6 +171,7 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
     public var rosetta: Bool
     public var forwardSSHAgent: Bool
     public var autoRemove: Bool
+    public var ttlSeconds: Int?
     public var command: [String]
 
     nonisolated public init(
@@ -203,6 +204,7 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         rosetta: Bool = false,
         forwardSSHAgent: Bool = false,
         autoRemove: Bool = false,
+        ttlSeconds: Int? = nil,
         command: [String] = AgentSandboxConfig.defaultIdleCommand
     ) {
         self.name = name
@@ -234,6 +236,7 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         self.rosetta = rosetta
         self.forwardSSHAgent = forwardSSHAgent
         self.autoRemove = autoRemove
+        self.ttlSeconds = ttlSeconds
         self.command = command
     }
 
@@ -374,6 +377,7 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         parts.append("rosetta=\(rosetta)")
         parts.append("ssh=\(forwardSSHAgent)")
         parts.append("rm=\(autoRemove)")
+        if let ttl = ttlSeconds, ttl > 0 { parts.append("ttl=\(ttl)") }
         parts.append("network=\(effectiveNetworkName)")
         parts.append("noDNS=\(disableDNS)")
         parts.append("dns=\(dnsServers.sorted().joined(separator: ","))")
@@ -436,6 +440,8 @@ public struct AgentSandboxInstance: Identifiable, Codable, Equatable, Sendable {
     public let purpose: String?
     public let preset: String?
     public let configSHA256: String?
+    public let ttlSeconds: Int?
+    public let expiresAtEpoch: Int64?
     public var memoryUsageBytes: UInt64?
     public var cpuUsageUsec: UInt64?
     public var networkRxBytes: UInt64?
@@ -444,6 +450,20 @@ public struct AgentSandboxInstance: Identifiable, Codable, Equatable, Sendable {
 
     public var isRunning: Bool {
         status.lowercased() == "running"
+    }
+
+    public var expiresAt: Date? {
+        expiresAtEpoch.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+    }
+
+    nonisolated public func remainingTTLSeconds(at now: Date = Date()) -> Int? {
+        guard let exp = expiresAtEpoch else { return nil }
+        return Int(exp - Int64(now.timeIntervalSince1970))
+    }
+
+    nonisolated public func isTTLExpired(at now: Date = Date()) -> Bool {
+        guard let rem = remainingTTLSeconds(at: now) else { return false }
+        return rem <= 0
     }
 
     nonisolated public init(
@@ -465,6 +485,8 @@ public struct AgentSandboxInstance: Identifiable, Codable, Equatable, Sendable {
         purpose: String? = nil,
         preset: String? = nil,
         configSHA256: String? = nil,
+        ttlSeconds: Int? = nil,
+        expiresAtEpoch: Int64? = nil,
         memoryUsageBytes: UInt64? = nil,
         cpuUsageUsec: UInt64? = nil,
         networkRxBytes: UInt64? = nil,
@@ -489,6 +511,8 @@ public struct AgentSandboxInstance: Identifiable, Codable, Equatable, Sendable {
         self.purpose = purpose
         self.preset = preset
         self.configSHA256 = configSHA256
+        self.ttlSeconds = ttlSeconds
+        self.expiresAtEpoch = expiresAtEpoch
         self.memoryUsageBytes = memoryUsageBytes
         self.cpuUsageUsec = cpuUsageUsec
         self.networkRxBytes = networkRxBytes
@@ -514,6 +538,8 @@ public enum SandboxTraceEventType: String, CaseIterable, Codable, Equatable, Sen
     case ephemeralTask = "task"
     case imageAction = "image"
     case stageOutBlocked = "stage_out_blocked"
+    case ttlExpired = "ttl_expired"
+    case specAction = "spec"
     case policyBlocked = "policy_blocked"
     case systemAction = "system"
 }
@@ -961,6 +987,12 @@ public enum AppleContainerService {
             }
         }
 
+        if let ttl = config.ttlSeconds {
+            guard (30...(7 * 86_400)).contains(ttl) else {
+                return .failure(.validationFailed("Sandbox TTL (\(ttl)s) must be between 30 seconds and 7 days."))
+            }
+        }
+
         return .success(())
     }
 
@@ -972,7 +1004,8 @@ public enum AppleContainerService {
 
     nonisolated public static func buildContainerArguments(
         for config: AgentSandboxConfig,
-        startImmediately: Bool = true
+        startImmediately: Bool = true,
+        referenceNow: Date = Date()
     ) throws -> [String] {
         if case .failure(let err) = validateConfig(config) {
             throw err
@@ -1073,6 +1106,11 @@ public enum AppleContainerService {
             mergedLabels["com.limen.purpose"] = config.purpose
         }
         mergedLabels["com.limen.config_sha256"] = config.configSHA256()
+        if let ttl = config.ttlSeconds, ttl > 0 {
+            mergedLabels["com.limen.ttl_seconds"] = "\(ttl)"
+            let expEpoch = Int64(referenceNow.timeIntervalSince1970) + Int64(ttl)
+            mergedLabels["com.limen.expires_at_epoch"] = "\(expEpoch)"
+        }
 
         for key in mergedLabels.keys.sorted() {
             args.append(contentsOf: ["-l", "\(key)=\(mergedLabels[key] ?? "")"])
@@ -1235,7 +1273,9 @@ public enum AppleContainerService {
             sessionId: rawLabels["com.limen.session"],
             purpose: rawLabels["com.limen.purpose"],
             preset: rawLabels["com.limen.preset"],
-            configSHA256: rawLabels["com.limen.config_sha256"]
+            configSHA256: rawLabels["com.limen.config_sha256"],
+            ttlSeconds: rawLabels["com.limen.ttl_seconds"].flatMap(Int.init),
+            expiresAtEpoch: rawLabels["com.limen.expires_at_epoch"].flatMap(Int64.init)
         )
     }
 

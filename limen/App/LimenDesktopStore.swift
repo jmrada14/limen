@@ -100,6 +100,7 @@ struct SandboxCreatorDraft: Equatable {
     var initialBlockLAN: Bool = true
     var initialRules: [SandboxNetworkRule] = []
     var applyPFOnLaunch: Bool = false
+    var ttlMinutes: Int = 0
     var envLines: String = ""
 
     static func generateName() -> String {
@@ -662,6 +663,7 @@ final class LimenDesktopStore: ObservableObject {
             if self.refreshTickCounter % 15 == 0 {
                 Task { [weak self] in
                     await self?.refreshUnifiedSecurityLogs()
+                    await self?.reapExpiredAgentSandboxesIfNeeded()
                 }
             }
             if self.refreshTickCounter % 30 == 0 && !self.sandboxPolicies.isEmpty {
@@ -1885,6 +1887,7 @@ final class LimenDesktopStore: ObservableObject {
         sandboxDraft.rosetta = cfg.rosetta
         sandboxDraft.forwardSSH = cfg.forwardSSHAgent
         sandboxDraft.autoRemove = cfg.autoRemove
+        sandboxDraft.ttlMinutes = (cfg.ttlSeconds ?? 0) / 60
         sandboxDraft.workdir = cfg.workdir
         sandboxDraft.purpose = profile.summary
         if let pol = profile.networkPolicy {
@@ -1958,6 +1961,103 @@ final class LimenDesktopStore: ObservableObject {
             lastSandboxDiff = report
         }
         return res
+    }
+
+    // MARK: - Declarative Project Spec (`limen-sandbox.json`) & Auto-TTL Reaper
+
+    func importProjectSpecToDraft(from path: String) -> String {
+        let baseDir = ((path as NSString).expandingTildeInPath as NSString).deletingLastPathComponent
+        switch AppleContainerService.loadProjectSpec(at: path) {
+        case .failure(let err):
+            return err.localizedDescription
+        case .success(let spec):
+            switch AppleContainerService.resolveProjectSpec(spec, baseDirectory: baseDir) {
+            case .failure(let err):
+                return err.localizedDescription
+            case .success(let (cfg, pol, _)):
+                let tempProfile = SavedSandboxProfile(
+                    name: spec.name,
+                    summary: spec.summary,
+                    config: cfg,
+                    networkPolicy: pol
+                )
+                applySavedProfileToDraft(tempProfile)
+                sandboxDraft.name = cfg.name
+                statusBanner = "Imported declarative spec '\((path as NSString).lastPathComponent)'."
+                return "Imported spec '\(spec.name)' (sha256:\(spec.specSHA256().prefix(12))…)."
+            }
+        }
+    }
+
+    func exportCurrentDraftAsProjectSpec(to path: String, config: AgentSandboxConfig, policy: SandboxNetworkPolicy?) -> String {
+        let ttlStr = config.ttlSeconds.map { "\($0 / 60)m" }
+        let spec = SandboxProjectSpec(
+            name: config.name,
+            summary: config.purpose,
+            ttl: ttlStr,
+            config: config,
+            networkPolicy: policy
+        )
+        switch AppleContainerService.saveProjectSpec(spec, to: path, overwrite: true) {
+        case .success(let savedPath):
+            statusBanner = "Exported declarative spec to \((savedPath as NSString).lastPathComponent)."
+            return "Exported spec to \(savedPath) (sha256:\(spec.specSHA256().prefix(12))…)."
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func launchProjectSpecFromFile(at path: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.launchProjectSpec(at: path, dryRun: false)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let up):
+            let msg = "Launched '\(up.launch.name)' from \((up.specPath as NSString).lastPathComponent)."
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            statusBanner = err.localizedDescription
+            return err.localizedDescription
+        }
+    }
+
+    func reapExpiredAgentSandboxes() async -> String {
+        let res = await Task.detached(priority: .utility) {
+            AppleContainerService.reapExpiredSandboxes(dryRun: false)
+        }.value
+        switch res {
+        case .success(let report):
+            if !report.reapedSandboxes.isEmpty {
+                await refreshSandboxes()
+                let msg = "Reaped \(report.reapedSandboxes.count) expired TTL sandbox(es): \(report.reapedSandboxes.joined(separator: ", "))."
+                statusBanner = msg
+                appendTimelineEvent(SecurityTimelineEvent(
+                    id: "tl-sbx-reap-\(Int64(Date().timeIntervalSince1970))",
+                    timestamp: Date(),
+                    source: .sandbox,
+                    severity: .low,
+                    title: "Auto-Reaped Expired Sandboxes",
+                    detail: report.reapedSandboxes.joined(separator: ", "),
+                    relatedPid: nil,
+                    relatedPort: nil,
+                    relatedAddress: nil
+                ))
+                return msg
+            }
+            return "No expired TTL sandboxes found."
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func reapExpiredAgentSandboxesIfNeeded() async {
+        let hasExpired = sandboxes.contains { $0.isTTLExpired() }
+        guard hasExpired else { return }
+        _ = await reapExpiredAgentSandboxes()
     }
 
     func commitAgentSandbox(name: String, imageReference: String) async -> String {
