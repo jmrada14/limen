@@ -15,8 +15,8 @@ Manage isolated Linux microVMs (`apple/container`) with security presets, `limen
 
 ![Limen Agent Sandboxes Workbench](docs/screenshots/agent-sandboxes.png)
 
-### Wireshark-Class 3-Pane Packet Analyzer (`⌘6`)
-Apple Silicon P-core parallel L2–L7 dissection (DNS, TLS SNI + JA3, HTTP, QUIC, SSH, WebSocket, ARP), compiled `-Y` display filters, per-packet process attribution, stream reassembly, and synchronized `ByteSpan` hex/ASCII inspection.
+### Wireshark-Class 3-Pane Packet Analyzer + Docked Packet AI Copilot (`⌘6`)
+Apple Silicon P-core parallel L2–L7 dissection (DNS, TLS SNI + JA3, HTTP, QUIC, SSH, WebSocket, ARP), compiled `-Y` display filters, per-packet process attribution, stream reassembly, synchronized `ByteSpan` hex/ASCII inspection, and an embedded **On-Device Packet AI Copilot** (`Ask AI`, `Explain #N`, `Explain Stream #S`) with 6 Wireshark-native tools and 1-click filter/frame/stream/PF containment chips.
 
 ![Limen Packet Analyzer](docs/screenshots/packet-analyzer.png)
 
@@ -71,7 +71,7 @@ A responsive SwiftUI desktop app paired with a live menu bar security & sandbox 
 | `⌘3` | **Network** | Live TCP/UDP connections with concurrent reverse DNS, interface counters/rates, `INTEL HIT`/`BEACONING` pills, **`Block Remote IP (PF)`**, Network Doctor, and ICMP/TCP latency prober. |
 | `⌘4` | **Ports & Processes** | Attack surface table (`LAN` vs `LOCAL`), clickable **Process Ancestry** lineage, `SecCode` trust, Mach-O entitlements, SHA-256 hash, **`Shield on LAN (PF)`**, **`Suspend (SIGSTOP)` / `Resume`**, and inline **NEON IOC Scan**. |
 | `⌘5` | **Wi-Fi Security** | Non-blocking CoreWLAN link telemetry (RSSI, noise, SNR, MCS, channel width), nearby AP scan, and RF channel congestion analysis. |
-| `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
+| `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, docked **On-Device Packet AI Copilot** (`Ask AI`, `Explain #N`, `Explain Stream #S` + 6 packet tools & 1-click filter/frame/stream/PF chips), live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
 | `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **9 live read-only tools**, tool-call pills, and human-confirmed host + sandbox containment playbooks — zero telemetry leaves your Mac. |
 | `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
 | `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
@@ -174,7 +174,7 @@ xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destin
 
 ### Tests & Benchmarks
 ```bash
-# Run full suite (83 unit & integration tests)
+# Run full suite (84 unit & integration tests)
 swift test
 
 # Run Apple Silicon benchmarks (must run in Release mode)
@@ -367,6 +367,7 @@ limen/
 │   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
 │   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
 │   │   ├── LimenAIAssistant.swift              # Apple FM session + 9 live tools + host/sandbox playbooks
+│   │   ├── PacketAIAssistant.swift             # Docked Packet Analyzer AI Copilot + 6 Wireshark tools
 │   │   └── ScreenshotShowcaseExporter.swift    # Automated Retina (@2x) documentation screenshot exporter
 │   ├── Views/
 │   │   ├── Desktop/                            # Overview, Anomalies, Network, Surface, Wi-Fi,
@@ -382,7 +383,7 @@ limen/
 │   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
 │   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
 │   └── LimenCLI/Main.swift
-└── Tests/LimenTests/                           # 83 tests (Agent Sandboxes, Active Defense, CLI,
+└── Tests/LimenTests/                           # 84 tests (Agent Sandboxes, Active Defense, CLI,
                                                 # Wireshark, Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 

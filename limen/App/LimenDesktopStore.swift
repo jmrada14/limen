@@ -2262,6 +2262,7 @@ final class LimenDesktopStore: ObservableObject {
 @MainActor
 final class PacketAnalyzerStore: ObservableObject {
     let captureController = LiveCaptureController()
+    let packetAI = PacketAIAssistant()
 
     @Published var packetFileName: String?
     @Published var allPackets: [DissectedPacket] = []
@@ -2329,6 +2330,7 @@ final class PacketAnalyzerStore: ObservableObject {
             let stats = PacketStatisticsEngine.analyze(packets: dissected)
             let expert = PacketExpertAnalyzer.analyze(packets: dissected)
             let streams = StreamReassembler.listStreams(packets: dissected)
+            let threats = NetworkThreatAnalyzer.analyzePackets(dissected)
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
 
             await MainActor.run {
@@ -2337,6 +2339,7 @@ final class PacketAnalyzerStore: ObservableObject {
                 self.packetStats = stats
                 self.expertReport = expert
                 self.streams = streams
+                self.packetThreats = threats
                 self.packetLoadSummary = String(
                     format: "%d sample packets analyzed in %.2f ms",
                     dissected.count,

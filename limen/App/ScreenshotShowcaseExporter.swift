@@ -690,6 +690,49 @@ enum ScreenshotShowcaseExporter {
         packetStore.packetStats = PacketStatisticsEngine.analyze(packets: dissected)
         packetStore.expertReport = PacketExpertAnalyzer.analyze(packets: dissected)
         packetStore.streams = StreamReassembler.listStreams(packets: dissected)
+        packetStore.packetThreats = NetworkThreatAnalyzer.analyzePackets(dissected)
         packetStore.packetLoadSummary = "\(dissected.count) packets dissected across 6 P-cores in 0.14 ms"
+
+        // Open the embedded Packet AI Copilot drawer in Packet Analyzer (⌘6) with a realistic packet Q&A!
+        packetStore.packetAI.availability = .available
+        packetStore.packetAI.isDrawerOpen = true
+        packetStore.packetAI.messages = [
+            PacketAIMessage(
+                role: .user,
+                content: "What domains and TLS handshakes are in this capture, and why did the GitHub connection stall?"
+            ),
+            PacketAIMessage(
+                role: .assistant,
+                content: """
+                • **TLS SNIs (3 ClientHellos):** `api.github.com:443` (#1), `pypi.org:443` (#3), and `registry.npmjs.org:443` (#4) from sandbox VM `192.168.64.5` — zero IOC hits.
+                • **Plaintext HTTP (#5–#6):** `pip` requested `GET /simple/requests/` on `pypi.org:80` (`200 OK`, 27 B JSON).
+                • **GitHub Stall & Reset (#7–#8):** `140.82.114.6:443` advertised a **TCP Zero Window (`win=0`)** in Frame #7 followed by a **TCP `RST`** in Frame #8.
+                """,
+                usedTools: ["extract_field_values", "analyze_packet_threats", "inspect_packet_detail"],
+                actions: [
+                    PacketAIAction(
+                        id: "show-filter-tls",
+                        label: "Filter: tls",
+                        detail: "Filter table to TLS handshake packets",
+                        icon: "line.3.horizontal.decrease.circle",
+                        kind: .applyDisplayFilter("tls")
+                    ),
+                    PacketAIAction(
+                        id: "show-pkt-7",
+                        label: "Frame #7",
+                        detail: "Jump to TCP Zero-Window packet #7",
+                        icon: "exclamationmark.triangle",
+                        kind: .selectPacket(7)
+                    ),
+                    PacketAIAction(
+                        id: "show-stream-3",
+                        label: "Stream #3",
+                        detail: "Open reassembled HTTP stream #3",
+                        icon: "arrow.left.arrow.right",
+                        kind: .openStream(3)
+                    ),
+                ]
+            ),
+        ]
     }
 }

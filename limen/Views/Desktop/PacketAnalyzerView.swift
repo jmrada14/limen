@@ -12,11 +12,15 @@ import UniformTypeIdentifiers
 
 struct PacketAnalyzerView: View {
     @ObservedObject var store: PacketAnalyzerStore
+    let desktopStore: LimenDesktopStore?
     @ObservedObject private var captureController: LiveCaptureController
+    @ObservedObject private var packetAI: PacketAIAssistant
 
-    init(store: PacketAnalyzerStore) {
+    init(store: PacketAnalyzerStore, desktopStore: LimenDesktopStore? = nil) {
         self.store = store
+        self.desktopStore = desktopStore
         self.captureController = store.captureController
+        self.packetAI = store.packetAI
     }
 
     @State private var subMode: SubMode = .inspector
@@ -73,58 +77,81 @@ struct PacketAnalyzerView: View {
 
             Divider()
 
-            if store.isLoadingPackets {
-                ProgressView("Dissecting packets across \(store.hardwareProfile.performanceCores) P-cores…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.allPackets.isEmpty && captureController.isCapturing {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("Listening on \(captureController.selectedInterface)… waiting for packets")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Button("Stop Capture") {
-                        captureController.stopCapture()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.allPackets.isEmpty {
-                ContentUnavailableView {
-                    Label("Packet Analyzer", systemImage: "waveform.and.magnifyingglass")
-                } description: {
-                    Text("Open any .pcap or .pcapng capture file, start a live libpcap capture, or load the built-in defensive sample trace for Apple Silicon parallel L2–L7 dissection.")
-                } actions: {
-                    HStack(spacing: 10) {
-                        Button("Open Capture File…") { showFileImporter = true }
-                            .buttonStyle(.borderedProminent)
-                            .fixedSize()
-                        Button("Live Capture…") {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showLiveCaptureBar = true
+            HSplitView {
+                Group {
+                    if store.isLoadingPackets {
+                        ProgressView("Dissecting packets across \(store.hardwareProfile.performanceCores) P-cores…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if store.allPackets.isEmpty && captureController.isCapturing {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text("Listening on \(captureController.selectedInterface)… waiting for packets")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Button("Stop Capture") {
+                                captureController.stopCapture()
                             }
-                            if captureController.availableDevices.isEmpty {
-                                captureController.refreshDevices()
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if store.allPackets.isEmpty {
+                        ContentUnavailableView {
+                            Label("Packet Analyzer", systemImage: "waveform.and.magnifyingglass")
+                        } description: {
+                            Text("Open any .pcap or .pcapng capture file, start a live libpcap capture, or load the built-in defensive sample trace for Apple Silicon parallel L2–L7 dissection.")
+                        } actions: {
+                            HStack(spacing: 10) {
+                                Button("Open Capture File…") { showFileImporter = true }
+                                    .buttonStyle(.borderedProminent)
+                                    .fixedSize()
+                                Button("Live Capture…") {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        showLiveCaptureBar = true
+                                    }
+                                    if captureController.availableDevices.isEmpty {
+                                        captureController.refreshDevices()
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .fixedSize()
+                                Button("Load Sample Trace") { store.loadSampleSecurityCapture() }
+                                    .buttonStyle(.bordered)
+                                    .fixedSize()
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .fixedSize()
-                        Button("Load Sample Trace") { store.loadSampleSecurityCapture() }
-                            .buttonStyle(.bordered)
-                            .fixedSize()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        switch subMode {
+                        case .inspector:
+                            inspectorThreePane
+                        case .expert:
+                            expertInfoView
+                        case .streams:
+                            streamsView
+                        case .stats:
+                            statisticsView
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                switch subMode {
-                case .inspector:
-                    inspectorThreePane
-                case .expert:
-                    expertInfoView
-                case .streams:
-                    streamsView
-                case .stats:
-                    statisticsView
+                .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+
+                if packetAI.isDrawerOpen {
+                    PacketAICopilotPane(
+                        assistant: packetAI,
+                        packetStore: store,
+                        desktopStore: desktopStore,
+                        selectedPacket: selectedPacket,
+                        selectedStreamID: selectedStreamID,
+                        onSelectPacket: { frameNumber in
+                            subMode = .inspector
+                            selectedPacketID = frameNumber
+                        },
+                        onOpenStream: { streamID in
+                            subMode = .streams
+                            selectedStreamID = streamID
+                        }
+                    )
                 }
             }
         }
@@ -257,7 +284,20 @@ struct PacketAnalyzerView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 300)
+            .fixedSize()
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    packetAI.isDrawerOpen.toggle()
+                }
+            } label: {
+                Label("Ask AI", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(packetAI.isDrawerOpen ? .purple : .accentColor)
+            .controlSize(.small)
+            .fixedSize()
+            .help("Toggle on-device Packet AI Copilot sidebar")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -657,6 +697,20 @@ struct PacketAnalyzerView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             Spacer()
+                            Button {
+                                packetAI.ask(
+                                    question: "Inspect and explain Frame #\(pkt.number) in detail, including its L4/L7 protocol fields and what this packet is doing.",
+                                    packetStore: store,
+                                    desktopStore: desktopStore,
+                                    selectedPacket: pkt,
+                                    selectedStreamID: selectedStreamID
+                                )
+                            } label: {
+                                Label("Explain #\(pkt.number)", systemImage: "sparkles")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Ask Packet AI to explain Frame #\(pkt.number)")
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -779,6 +833,21 @@ struct PacketAnalyzerView: View {
                         .toggleStyle(.checkbox)
                         .font(.caption)
                     Spacer()
+                    if let activeStream = store.streams.first(where: { $0.id == selectedStreamID }) ?? store.streams.first {
+                        Button {
+                            packetAI.ask(
+                                question: "Follow and explain Stream #\(activeStream.streamId) (\(activeStream.clientEndpoint) <-> \(activeStream.serverEndpoint)), summarizing what was exchanged and any anomalies.",
+                                packetStore: store,
+                                desktopStore: desktopStore,
+                                selectedPacket: selectedPacket,
+                                selectedStreamID: activeStream.streamId
+                            )
+                        } label: {
+                            Label("Explain Stream #\(activeStream.streamId)", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)

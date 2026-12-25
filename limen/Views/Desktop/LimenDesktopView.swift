@@ -126,7 +126,7 @@ struct LimenDesktopView: View {
         case .sandboxes:
             AgentSandboxesView(store: store, packetStore: packetStore)
         case .packets:
-            PacketAnalyzerView(store: packetStore)
+            PacketAnalyzerView(store: packetStore, desktopStore: store)
         case .assistant:
             AIAssistantView(assistant: aiAssistant, desktopStore: store, packetStore: packetStore)
         }
