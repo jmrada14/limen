@@ -4,6 +4,47 @@ A fast, Apple Silicon-optimized **defensive system & network security suite**, *
 
 Built for both humans and AI agents: every capability is accessible through the minimalist macOS desktop app (`⌘1`–`⌘0`), interactive terminal TUIs, deterministic compact `--json` CLI commands, and a ready-to-use Agent Skill (`.agents/skills/limen/`).
 
+![Limen Overview Dashboard](docs/screenshots/overview.png)
+
+---
+
+## Feature Tour & Screenshots
+
+### Native Apple Container Agent Sandboxes & Per-Sandbox PF Firewall (`⌘0`)
+Manage isolated Linux microVMs (`apple/container`) with security presets, `limen-sandbox.json` specs, `--ttl` auto-expiring leases, per-sandbox kernel PF allowlists & dynamic CDN PF tables, Glass-Box live packet capture, and a 50 GB/s ARM64 NEON stage-out malware gate.
+
+![Limen Agent Sandboxes Workbench](docs/screenshots/agent-sandboxes.png)
+
+### Wireshark-Class 3-Pane Packet Analyzer (`⌘6`)
+Apple Silicon P-core parallel L2–L7 dissection (DNS, TLS SNI + JA3, HTTP, QUIC, SSH, WebSocket, ARP), compiled `-Y` display filters, per-packet process attribution, stream reassembly, and synchronized `ByteSpan` hex/ASCII inspection.
+
+![Limen Packet Analyzer](docs/screenshots/packet-analyzer.png)
+
+### Active Defense Center & PF Anchor Containment (`⌘9`)
+Enforce isolated kernel firewall rules inside `com.apple/limen.defense` (`/etc/pf.conf` untouched), toggle Emergency Host Lockdown, freeze suspicious processes in memory with `SIGSTOP`, and correlate NIDS, offline Threat Intel IOCs, `kqueue` FIM, and Hardware Privacy alerts.
+
+![Limen Active Defense Center](docs/screenshots/active-defense.png)
+
+### On-Device Apple Foundation Models Security Assistant (`⌘7`)
+100% local on-device inference with **9 live read-only diagnostic tools** and human-confirmed host & sandbox containment playbooks — zero telemetry ever leaves your Mac.
+
+![Limen On-Device AI Assistant](docs/screenshots/ai-assistant.png)
+
+### Attack Surface (`⌘4`), Live Network Sockets (`⌘3`) & Host Hardening (`⌘8`)
+
+| Ports & Process Ancestry (`⌘4`) | Live Connections & Beaconing (`⌘3`) |
+| :---: | :---: |
+| ![Ports and Processes](docs/screenshots/ports-and-processes.png) | ![Live Network Security](docs/screenshots/network-security.png) |
+
+![macOS Host Hardening and Persistence Auditor](docs/screenshots/host-security.png)
+
+### macOS Menu Bar Security & Sandbox Command HUD
+Instant access to your defensive posture score, `CAM` / `MIC` / `VPN` privacy indicators, live RX/TX throughput, 1-click PF Emergency Lockdown (with inline `sudo` authentication), and running Agent Sandbox Quarantine / Start / Stop controls.
+
+<p align="center">
+  <img src="docs/screenshots/menubar-hud.png" alt="Limen Menu Bar Security & Sandbox Command HUD" width="364" />
+</p>
+
 ---
 
 ## Architecture Overview
@@ -279,6 +320,7 @@ limen/
 │       ├── commands-and-json.md
 │       ├── defensive-playbooks.md
 │       └── packets-and-filters.md
+├── docs/screenshots/              # Retina (@2x) macOS desktop & Menu Bar HUD feature screenshots
 ├── Package.swift                  # Shared SwiftPM manifest (LimenCore + limen CLI + tests)
 ├── limen.xcodeproj                # Native macOS desktop & menu bar app (Xcode folder sync)
 ├── limen/
@@ -324,7 +366,8 @@ limen/
 │   ├── App/
 │   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
 │   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
-│   │   └── LimenAIAssistant.swift              # Apple FM session + 9 live tools + host/sandbox playbooks
+│   │   ├── LimenAIAssistant.swift              # Apple FM session + 9 live tools + host/sandbox playbooks
+│   │   └── ScreenshotShowcaseExporter.swift    # Automated Retina (@2x) documentation screenshot exporter
 │   ├── Views/
 │   │   ├── Desktop/                            # Overview, Anomalies, Network, Surface, Wi-Fi,
 │   │   │                                       # Packet Analyzer, AI Assistant, Host Security,
