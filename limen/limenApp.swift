@@ -42,6 +42,8 @@ struct LimenApp: App {
                     .keyboardShortcut("8", modifiers: .command)
                 Button("Active Defense") { desktopStore.selectedSection = .activeDefense }
                     .keyboardShortcut("9", modifiers: .command)
+                Button("Agent Sandboxes") { desktopStore.selectedSection = .sandboxes }
+                    .keyboardShortcut("0", modifiers: .command)
                 Divider()
                 Button(desktopStore.isMonitoring ? "Pause Monitoring" : "Resume Monitoring") {
                     desktopStore.toggleMonitoring()

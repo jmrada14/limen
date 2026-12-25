@@ -2,7 +2,7 @@
 
 A fast, Apple Silicon-optimized **defensive system & network security suite**, **Wireshark-class packet analyzer**, and **active containment toolkit** for **macOS** (native SwiftUI desktop app + menu bar companion + CLI) and **Linux** (native CLI), powered by a shared `LimenCore` engine.
 
-Built for both humans and AI agents: every capability is accessible through the minimalist macOS desktop app (`⌘1`–`⌘9`), interactive terminal TUIs, deterministic compact `--json` CLI commands, and a ready-to-use Agent Skill (`.agents/skills/limen/`).
+Built for both humans and AI agents: every capability is accessible through the minimalist macOS desktop app (`⌘1`–`⌘0`), interactive terminal TUIs, deterministic compact `--json` CLI commands, and a ready-to-use Agent Skill (`.agents/skills/limen/`).
 
 ---
 
@@ -11,8 +11,8 @@ Built for both humans and AI agents: every capability is accessible through the 
 ```mermaid
 flowchart TD
     Core["LimenCore (macOS + Linux Swift library)<br/>libproc • NEON SIMD • Accelerate/vDSP • libpcap • SecCode • PF • kqueue"]
-    Core --> App["Limen Desktop (macOS SwiftUI + Menu Bar)<br/>9 Security Tabs • Live Capture • 7-Tool Apple FM Assistant"]
-    Core --> CLI["limen CLI v1.4.0 (macOS + Linux)<br/>TUIs • JSON / Compact Mode • Exit Codes"]
+    Core --> App["Limen Desktop (macOS SwiftUI + Menu Bar)<br/>10 Security Tabs • Live Capture • Agent Sandboxes • 8-Tool Apple FM Assistant"]
+    Core --> CLI["limen CLI v1.5.0 (macOS + Linux)<br/>TUIs • JSON / Compact Mode • Exit Codes"]
     CLI --> Skill[".agents/skills/limen<br/>Agent Skill & Reference Playbooks"]
 ```
 
@@ -20,7 +20,7 @@ flowchart TD
 
 ## Key Capabilities
 
-### 1. Native macOS Desktop Workbench (`⌘1`–`⌘9`) & Menu Bar Companion
+### 1. Native macOS Desktop Workbench (`⌘1`–`⌘0`) & Menu Bar Companion
 A responsive SwiftUI desktop app paired with a lightweight menu bar status popover (live score, RX/TX rates, active alerts):
 
 | Shortcut | Section | Purpose |
@@ -31,9 +31,10 @@ A responsive SwiftUI desktop app paired with a lightweight menu bar status popov
 | `⌘4` | **Ports & Processes** | Attack surface table (`LAN` vs `LOCAL`), clickable **Process Ancestry** lineage, `SecCode` trust, Mach-O entitlements, SHA-256 hash, **`Shield on LAN (PF)`**, **`Suspend (SIGSTOP)` / `Resume`**, and inline **NEON IOC Scan**. |
 | `⌘5` | **Wi-Fi Security** | Non-blocking CoreWLAN link telemetry (RSSI, noise, SNR, MCS, channel width), nearby AP scan, and RF channel congestion analysis. |
 | `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
-| `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **7 live read-only tools**, tool-call pills, and human-confirmed containment playbooks — zero telemetry leaves your Mac. |
+| `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **8 live read-only tools**, tool-call pills, and human-confirmed containment playbooks — zero telemetry leaves your Mac. |
 | `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
 | `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
+| `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets (`Air-Gapped`, `Read-Only Workspace`, `Scoped Coding Agent`, `Custom`), resource/mount/network controls, dry-run CLI preview, traced `exec`, live logs/stats, and one-click **PF VM Quarantine**. |
 
 ### 2. Active Network & Process Containment
 - **Isolated PF Anchor (`com.apple/limen.defense`):** Enforces kernel firewall rules via `/sbin/pfctl -E` without ever modifying `/etc/pf.conf` or Apple's system anchors.
@@ -66,7 +67,15 @@ Powered locally by Apple's `FoundationModels` framework (`@Generable` `Tool` cal
 - **`inspect_host_security`** — Hardening checks, flagged persistence items, and baseline drift.
 - **`inspect_active_defense`** — PF rules, lockdown status, NIDS findings, IOC hits, FIM mutations, mic/camera state, and Unified Log alerts.
 - **`scan_process_iocs`** — Runs the ARM64 NEON IOC scanner and risky-entitlement check on demand.
+- **`inspect_sandboxes`** — Reports Apple Container runtime status, active agent sandboxes, network/preset policy, and recent trace events.
 - Surfaces human-confirmed **Recommended Actions** (`Block IP`, `Shield Port`, `Suspend`, `Scan IOCs`) right below the reply.
+
+### 6. Native Apple Container Agent Sandboxes (`⌘0` & `limen sandbox`)
+Built on Apple's open-source [`apple/container`](https://github.com/apple/container) lightweight Linux VM runtime for Apple Silicon, with strict policy guardrails and end-to-end traceability:
+- **Controllable Presets:** `airgapped` (internal `vmnet` `limen-internal` + `--no-dns` + read-only rootfs + `--cap-drop ALL` + no mounts), `workspace-ro` (read-only `/workspace` bind + internal `vmnet`), `workspace-rw` (writable scoped `/workspace` + default `vmnet` + risky caps dropped), and `custom`.
+- **Hard-Blocked Sensitive Host Mounts:** Resolves symlinks and blocks mounting `/`, `/etc`, `~`, `~/.ssh`, `~/Library/Keychains`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.kube`, and Limen app data; rejects commas in bind paths and redacts sensitive `-e KEY=...` values in previews and trace logs.
+- **Provenance & Trace Ledger:** Stamps every VM with OCI labels (`com.limen.managed`, `com.limen.preset`, `com.limen.agent`, `com.limen.session`, `com.limen.config_sha256`) and logs all lifecycle actions, `exec` commands (exit code, duration, output preview), and PF quarantines to `~/Library/Application Support/Limen/sandbox-traces.jsonl`.
+- **One-Click PF VM Quarantine:** Resolves a sandbox's dedicated `vmnet` IP and isolates it via `com.apple/limen.defense` (with `--dry-run` preview on CLI).
 
 ---
 
@@ -107,7 +116,7 @@ mkdir -p ~/.local/bin
 ln -sf "$(pwd)/.build/release/limen" ~/.local/bin/limen
 
 # Verify
-limen --version   # 1.4.0
+limen --version   # 1.5.0
 ```
 
 ### Build the macOS Desktop App
@@ -119,7 +128,7 @@ xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destin
 
 ### Tests & Benchmarks
 ```bash
-# Run full suite (67 unit & integration tests)
+# Run full suite (72 unit & integration tests)
 swift test
 
 # Run Apple Silicon benchmarks (must run in Release mode)
@@ -142,12 +151,13 @@ limen completions fish > ~/.config/fish/completions/limen.fish
 
 ## CLI Command Reference
 
-`limen --help` organizes commands into 5 groups:
+`limen --help` organizes commands into 6 groups:
 
 | Group | Commands |
 | :--- | :--- |
 | **Overview & Agent Discovery** | `status` *(default)*, `anomalies`, `capabilities` *(aliases: `agent-guide`, `schema`)* |
 | **Host & Active Defense** | `security` *(aliases: `sec`, `host`)*, `defense` *(aliases: `def`, `shield`)* |
+| **Agent Sandboxes (Apple Container)** | `sandbox` *(aliases: `sbx`, `container`)* |
 | **Network, Wi-Fi & Packet Analysis** | `net`, `wifi`, `pkt` *(aliases: `shark`, `packet`)*, `nm` *(alias: `netmon`)* |
 | **Ports & Process Control** | `ports`, `ps`, `kp` *(alias: `kill-port`)*, `pk` *(alias: `kill-process`)* |
 | **Shell Integration** | `completions <zsh\|bash\|fish>` |
@@ -190,6 +200,15 @@ limen defense ioc add --type ip --value 198.51.100.9 --label "C2" --severity cri
 limen defense ioc match 198.51.100.9 --json
 limen defense freeze <pid> -y --json && limen defense resume <pid> --json
 
+# Native Apple Container agent sandboxes (controllable presets, traced exec & PF quarantine)
+limen sandbox system status --json
+limen sandbox presets --json
+limen sandbox run --preset airgapped --name agent-sbx-demo --dry-run --json
+limen sandbox run --preset workspace-ro --workspace . --agent coder --session s1
+limen sandbox exec agent-sbx-demo --agent coder -- uname -a
+limen sandbox quarantine agent-sbx-demo --dry-run --json
+limen sandbox trace --limit 20 --json
+
 # Wireshark-class packet capture, JA3 extraction, expert info & stream reassembly
 limen pkt interfaces --json
 sudo limen pkt capture -i en0 -c 200 -f "tcp port 443" -w out.pcap
@@ -228,7 +247,7 @@ Limen ships with a harness-agnostic **Agent Skill** at [`.agents/skills/limen/SK
 - **Exit Codes:** `0` success • `1` runtime error / missing target / `sudo` required / safety-blocked • `2` baseline drift (`--fail-on-drift`) or validation error • `64` CLI usage error.
 
 ### Privileges
-- **Unprivileged:** `status`, `anomalies`, `capabilities`, `security` (all subcommands), `defense nids`/`ioc`/`--dry-run`, `net`, `wifi`, `ports`/`ps` inspection, and offline `pkt read`/`expert`/`stats`/`follow`.
+- **Unprivileged:** `status`, `anomalies`, `capabilities`, `security` (all subcommands), `defense nids`/`ioc`/`--dry-run`, `sandbox` (all subcommands except live PF `quarantine` apply), `net`, `wifi`, `ports`/`ps` inspection, and offline `pkt read`/`expert`/`stats`/`follow`.
 - **Requires `sudo` (or direct `/dev/bpf*` read):** Live `pkt capture` (in-app desktop prompt includes optional session `admin`-group `/dev/bpf*` read access until reboot), applying live PF rules, and terminating/freezing foreign-owned PIDs.
 
 ---
@@ -255,6 +274,7 @@ limen/
 │   │   ├── Providers/             # libproc (macOS) / /proc (Linux), CoreWLAN, getifaddrs
 │   │   └── Services/
 │   │       ├── AnomalyDetectionService.swift
+│   │       ├── AppleContainerService.swift     # Native Apple Container VM sandboxes & trace ledger
 │   │       ├── CodeSignatureInspector.swift    # SecCode trust, path check, Mach-O entitlements
 │   │       ├── DisplayFilterEngine.swift       # Compiled Wireshark-style -Y engine
 │   │       ├── ExtendedProtocolDissectors.swift # QUIC, DHCP, NTP, SSH, WebSocket
@@ -281,22 +301,22 @@ limen/
 │   ├── App/
 │   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
 │   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
-│   │   └── LimenAIAssistant.swift              # Apple FM session + 7 live tools + playbooks
+│   │   └── LimenAIAssistant.swift              # Apple FM session + 8 live tools + playbooks
 │   ├── Views/
 │   │   ├── Desktop/                            # Overview, Anomalies, Network, Surface, Wi-Fi,
 │   │   │                                       # Packet Analyzer, AI Assistant, Host Security,
-│   │   │                                       # Active Defense (⌘1–⌘9)
+│   │   │                                       # Active Defense, Agent Sandboxes (⌘1–⌘0)
 │   │   └── *.swift                             # Menu bar popover & confirmation sheets
 │   └── limenApp.swift
 ├── Sources/
 │   ├── LimenCLICore/
 │   │   ├── Commands/                           # status, anomalies, capabilities, security, defense,
-│   │   │                                       # net, wifi, pkt, nm, ports, ps, kp, pk, completions
+│   │   │                                       # sandbox, net, wifi, pkt, nm, ports, ps, kp, pk, completions
 │   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
 │   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
 │   └── LimenCLI/Main.swift
-└── Tests/LimenTests/                           # 67 tests (Active Defense, CLI, Wireshark,
-                                                # Security, Concurrency, Wi-Fi, Benchmarks)
+└── Tests/LimenTests/                           # 72 tests (Agent Sandboxes, Active Defense, CLI,
+                                                # Wireshark, Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 
 ---

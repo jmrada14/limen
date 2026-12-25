@@ -6,9 +6,10 @@ description: >-
   PCAP/JA3/stream dissection, anomaly detection, macOS host hardening and
   persistence auditing, Mach-O entitlements and ARM64 NEON binary IOC scanning,
   real-time kqueue file integrity monitoring (FIM), hardware privacy checks,
-  Unified Log triage, and PF firewall containment. Activate whenever the user
-  asks to inspect ports, processes, sockets, Wi-Fi, packets/PCAPs, anomalies,
-  host security, IOCs, or firewall containment using `limen`.
+  Unified Log triage, PF firewall containment, and native Apple Container agent
+  sandboxes. Activate whenever the user asks to inspect ports, processes, sockets,
+  Wi-Fi, packets/PCAPs, anomalies, host security, IOCs, firewall containment, or
+  isolated agent sandboxes using `limen`.
 ---
 
 # Limen CLI Skill
@@ -61,6 +62,7 @@ fields.
 | **Host Security** | `limen security audit --json`<br>`limen security hardening --json`<br>`limen security persistence --flagged-only --json`<br>`limen security scan --pid <pid> --json`<br>`limen security privacy --json`<br>`limen security fim --duration 10 --json`<br>`limen security logs --last-minutes 15 --json`<br>`limen security baseline save`<br>`limen security baseline check --fail-on-drift --json` | No |
 | **NIDS & Threat Intel** | `limen defense nids --json`<br>`limen defense nids --pcap out.pcap --json`<br>`limen defense ioc list --json`<br>`limen defense ioc match <ip\|domain\|sha256\|ja3> --json`<br>`limen defense ioc add --type ip --value <ip> --label "<note>" --severity high` | No |
 | **Active Containment** | `limen defense block-ip <ip-or-cidr> --dry-run`<br>`limen defense shield-port <port> --proto tcp --dry-run`<br>`limen defense lockdown dry-run`<br>`limen defense freeze <pid> -y --json` / `resume <pid> --json` | PF apply only |
+| **Agent Sandboxes (Apple Container)** | `limen sandbox system status --json` / `start`<br>`limen sandbox presets --json`<br>`limen sandbox run --preset airgapped --name sbx --dry-run --json`<br>`limen sandbox run --preset workspace-ro --workspace . --agent a1`<br>`limen sandbox exec <name> --agent a1 -- uname -a`<br>`limen sandbox list --managed-only --json`<br>`limen sandbox quarantine <name> --dry-run --json`<br>`limen sandbox trace --limit 20 --json` | PF quarantine apply only |
 
 ## Exit Codes & Verification
 

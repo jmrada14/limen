@@ -48,6 +48,14 @@ struct LimenDesktopView: View {
                             .padding(.vertical, 1)
                             .background((store.isLockdownEnabled ? Color.red : Color.purple).opacity(0.18), in: Capsule())
                             .foregroundStyle(store.isLockdownEnabled ? .red : .purple)
+                    } else if section == .sandboxes && store.runningSandboxCount > 0 {
+                        Text("\(store.runningSandboxCount)")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.green.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.green)
                     }
                 }
                 .padding(.vertical, 2)
@@ -97,6 +105,8 @@ struct LimenDesktopView: View {
                     HostSecurityView(store: store)
                 case .activeDefense:
                     ActiveDefenseView(store: store, packetStore: packetStore)
+                case .sandboxes:
+                    AgentSandboxesView(store: store, packetStore: packetStore)
                 case .packets:
                     PacketAnalyzerView(store: packetStore)
                 case .assistant:

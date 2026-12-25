@@ -17,6 +17,7 @@ final class CLIAgentUsabilityTests: XCTestCase {
         let rootUpper = rootHelp.uppercased()
         XCTAssertTrue(rootUpper.contains("OVERVIEW & AGENT DISCOVERY"))
         XCTAssertTrue(rootUpper.contains("HOST & ACTIVE DEFENSE"))
+        XCTAssertTrue(rootUpper.contains("AGENT SANDBOXES (APPLE CONTAINER)"))
         XCTAssertTrue(rootUpper.contains("NETWORK, WI-FI & PACKET ANALYSIS"))
         XCTAssertTrue(rootUpper.contains("PORTS & PROCESS CONTROL"))
         XCTAssertTrue(rootUpper.contains("SHELL INTEGRATION"))
@@ -28,6 +29,7 @@ final class CLIAgentUsabilityTests: XCTestCase {
         for helpText in [
             SecurityCommand.helpMessage(),
             DefenseCommand.helpMessage(),
+            SandboxCommand.helpMessage(),
             PacketCommand.helpMessage(),
             PortsCommand.helpMessage(),
             CapabilitiesCommand.helpMessage(),
@@ -53,14 +55,14 @@ final class CLIAgentUsabilityTests: XCTestCase {
 
     func testCapabilitiesManifestCompleteness() throws {
         let manifest = CapabilitiesCommand.buildManifest()
-        XCTAssertEqual(manifest.version, "1.4.0")
+        XCTAssertEqual(manifest.version, "1.5.0")
         XCTAssertFalse(manifest.agentRules.isEmpty)
         XCTAssertNotNil(manifest.exitCodes["0"])
         XCTAssertNotNil(manifest.exitCodes["2"])
         XCTAssertTrue(manifest.displayFilterFields.contains("tls.handshake.ja3"))
 
         let names = Set(manifest.commands.map(\.name))
-        for expected in ["status", "anomalies", "capabilities", "security", "defense", "ports", "ps", "net", "wifi", "pkt", "nm", "kp", "pk"] {
+        for expected in ["status", "anomalies", "capabilities", "security", "defense", "sandbox", "ports", "ps", "net", "wifi", "pkt", "nm", "kp", "pk"] {
             XCTAssertTrue(names.contains(expected), "Missing command family '\(expected)' in manifest.")
         }
 
@@ -76,6 +78,8 @@ final class CLIAgentUsabilityTests: XCTestCase {
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["security", "baseline", "check", "--fail-on-drift", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["defense", "block-ip", "198.51.100.25", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["defense", "shield-port", "8080", "--proto", "tcp", "--dry-run", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "presets", "--json"]))
+        XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["sandbox", "run", "--preset", "airgapped", "--dry-run", "--json"]))
         XCTAssertNoThrow(try LimenRootCommand.parseAsRoot(["capabilities", "--json"]))
     }
 }

@@ -22,6 +22,7 @@ enum DesktopSection: String, CaseIterable, Identifiable {
     case wifi = "Wi-Fi Security"
     case hostSecurity = "Host Security"
     case activeDefense = "Active Defense"
+    case sandboxes = "Agent Sandboxes"
     case packets = "Packet Analyzer"
     case assistant = "AI Assistant"
 
@@ -36,6 +37,7 @@ enum DesktopSection: String, CaseIterable, Identifiable {
         case .wifi: return "wifi"
         case .hostSecurity: return "checkmark.shield"
         case .activeDefense: return "shield.checkered"
+        case .sandboxes: return "cube.transparent"
         case .packets: return "magnifyingglass.circle"
         case .assistant: return "sparkles"
         }
@@ -52,6 +54,7 @@ enum SecurityTimelineSource: String, Codable, CaseIterable, Equatable, Sendable 
     case privacy = "Privacy"
     case unifiedLog = "Unified Log"
     case baseline = "Baseline"
+    case sandbox = "Agent Sandbox"
 }
 
 struct SecurityTimelineEvent: Identifiable, Codable, Equatable, Sendable {
@@ -147,6 +150,8 @@ private struct ForensicBundleExport: Encodable {
     let flaggedPersistence: [PersistenceItem]
     let baselineDrifts: [BaselineDriftItem]
     let externalConnections: [NetworkConnection]
+    let sandboxes: [AgentSandboxInstance]
+    let sandboxTraces: [SandboxTraceEvent]
 }
 
 extension DetailedPort {
@@ -246,6 +251,20 @@ final class LimenDesktopStore: ObservableObject {
     @Published var isQueryingLogs: Bool = false
     @Published var timelineEvents: [SecurityTimelineEvent] = []
 
+    // Native Apple Container Agent Sandboxes
+    @Published var containerRuntimeState: AppleContainerRuntimeState = AppleContainerRuntimeState(
+        status: .serviceStopped,
+        detail: "Checking Apple Container runtime…"
+    )
+    @Published var sandboxes: [AgentSandboxInstance] = []
+    @Published var sandboxTraces: [SandboxTraceEvent] = []
+    @Published var isRefreshingSandboxes: Bool = false
+    @Published var isPerformingSandboxAction: Bool = false
+
+    var runningSandboxCount: Int {
+        sandboxes.filter(\.isRunning).count
+    }
+
     private var pendingFirewallRules: [FirewallBlockRule]?
     private var pendingLockdownState: Bool?
     private var pendingFirewallSuccessMessage: String?
@@ -333,6 +352,7 @@ final class LimenDesktopStore: ObservableObject {
             await self.refreshWiFi(performScan: false)
             await self.refreshHostSecurity()
             await self.refreshUnifiedSecurityLogs()
+            await self.refreshSandboxes()
             while !Task.isCancelled && self.isMonitoring {
                 let effectiveInterval = self.isAppActive
                     ? max(0.5, self.refreshInterval)
@@ -591,6 +611,11 @@ final class LimenDesktopStore: ObservableObject {
             if self.refreshTickCounter % 15 == 0 {
                 Task { [weak self] in
                     await self?.refreshUnifiedSecurityLogs()
+                }
+            }
+            if self.selectedSection == .sandboxes && self.refreshTickCounter % 5 == 0 {
+                Task { [weak self] in
+                    await self?.refreshSandboxes()
                 }
             }
             self.dispatchNotificationsIfNeeded(anomalies: batch.activeAnomalies, drifts: batch.baselineDrifts)
@@ -1229,7 +1254,9 @@ final class LimenDesktopStore: ObservableObject {
             hardeningReport: hardeningReport,
             flaggedPersistence: persistenceItems.filter { $0.riskLevel != .trusted },
             baselineDrifts: baselineDrifts,
-            externalConnections: externalConns
+            externalConnections: externalConns,
+            sandboxes: sandboxes,
+            sandboxTraces: sandboxTraces
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1351,6 +1378,218 @@ final class LimenDesktopStore: ObservableObject {
         defer { isScanningWiFi = false }
         let report = await core.wifi.analyzeWiFi(interfaceName: nil, performScan: performScan)
         self.wifiReport = report
+    }
+
+    // MARK: - Native Apple Container Agent Sandboxes
+
+    func refreshSandboxes() async {
+        guard !isRefreshingSandboxes else { return }
+        isRefreshingSandboxes = true
+        defer { isRefreshingSandboxes = false }
+
+        let result = await Task.detached(priority: .utility) { () -> (AppleContainerRuntimeState, [AgentSandboxInstance], [SandboxTraceEvent]) in
+            let runtime = AppleContainerService.detectRuntime()
+            let traces = AppleContainerTraceStore.shared.load(limit: 250)
+            guard runtime.isReady else {
+                return (runtime, [], traces)
+            }
+            let list = (try? AppleContainerService.listSandboxes(includeStopped: true, managedOnly: false, includeStats: true).get()) ?? []
+            return (runtime, list, traces)
+        }.value
+
+        self.containerRuntimeState = result.0
+        self.sandboxes = result.1
+        self.sandboxTraces = result.2
+    }
+
+    func startContainerService() async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.startSystemService(enableKernelInstall: true)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            statusBanner = err.localizedDescription
+            return err.localizedDescription
+        }
+    }
+
+    func stopContainerService() async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.stopSystemService()
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            statusBanner = err.localizedDescription
+            return err.localizedDescription
+        }
+    }
+
+    func createAgentSandbox(
+        config: AgentSandboxConfig,
+        startImmediately: Bool = true
+    ) async -> Result<SandboxLaunchResult, SandboxServiceError> {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.launchSandbox(config: config, startImmediately: startImmediately, dryRun: false)
+        }.value
+
+        if case .success(let launch) = res {
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-sbx-launch-\(launch.name)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .sandbox,
+                severity: config.networkMode == .internalOnly ? .low : .medium,
+                title: "Sandbox \(startImmediately ? "Started" : "Created"): \(launch.name)",
+                detail: "Preset \(launch.preset.rawValue) • \(launch.image) • net=\(launch.network) • sha256:\(launch.configSHA256.prefix(12))",
+                relatedPid: nil,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+            statusBanner = "Launched agent sandbox '\(launch.name)'."
+        }
+        await refreshSandboxes()
+        return res
+    }
+
+    func execInAgentSandbox(
+        name: String,
+        commandLine: String,
+        workdir: String? = nil
+    ) async -> Result<SandboxExecResult, SandboxServiceError> {
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(.validationFailed("Enter a command to execute."))
+        }
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+
+        let agentId = sandboxes.first(where: { $0.id == name })?.agentId
+        let sessionId = sandboxes.first(where: { $0.id == name })?.sessionId
+        let args = ["/bin/sh", "-c", trimmed]
+
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.execInSandbox(
+                name: name,
+                command: args,
+                workdir: workdir,
+                agentId: agentId,
+                sessionId: sessionId
+            )
+        }.value
+
+        sandboxTraces = await Task.detached(priority: .utility) {
+            AppleContainerTraceStore.shared.load(limit: 250)
+        }.value
+        return res
+    }
+
+    func fetchAgentSandboxLogs(name: String, bootLog: Bool) async -> String {
+        let res = await Task.detached(priority: .utility) {
+            AppleContainerService.fetchLogs(name: name, tail: 200, bootLog: bootLog)
+        }.value
+        switch res {
+        case .success(let text): return text
+        case .failure(let err): return "Error: \(err.localizedDescription)"
+        }
+    }
+
+    func stopAgentSandbox(name: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.stopSandbox(name: name)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            appendTimelineEvent(SecurityTimelineEvent(
+                id: "tl-sbx-stop-\(name)-\(Int64(Date().timeIntervalSince1970))",
+                timestamp: Date(),
+                source: .sandbox,
+                severity: .low,
+                title: "Sandbox Stopped: \(name)",
+                detail: msg,
+                relatedPid: nil,
+                relatedPort: nil,
+                relatedAddress: nil
+            ))
+            return msg
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    func deleteAgentSandbox(name: String, force: Bool) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.deleteSandbox(name: name, force: force)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg): return msg
+        case .failure(let err): return err.localizedDescription
+        }
+    }
+
+    func quarantineAgentSandbox(instance: AgentSandboxInstance) {
+        guard let ip = instance.ipAddress,
+              let validIP = FirewallContainmentService.validateIPOrCIDR(ip) else {
+            statusBanner = "Sandbox '\(instance.id)' does not have a blockable vmnet IP."
+            return
+        }
+        requestBlockIP(
+            validIP,
+            duration: .oneHour,
+            reason: "Quarantined agent sandbox '\(instance.id)'"
+        )
+        AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+            sandboxName: instance.id,
+            agentId: instance.agentId,
+            sessionId: instance.sessionId,
+            eventType: .pfQuarantined,
+            summary: "Requested PF quarantine for VM IP \(validIP) in \(FirewallContainmentService.pfAnchorName)",
+            vmIPAddress: validIP
+        ))
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+    }
+
+    func clearAgentSandboxTraces(sandboxName: String? = nil) {
+        AppleContainerTraceStore.shared.clear(sandboxName: sandboxName)
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+    }
+
+    func exportSandboxAuditJSON() -> Data? {
+        struct SandboxAuditExport: Encodable {
+            let exportedAt: Date
+            let runtime: AppleContainerRuntimeState
+            let sandboxes: [AgentSandboxInstance]
+            let traces: [SandboxTraceEvent]
+        }
+        let payload = SandboxAuditExport(
+            exportedAt: Date(),
+            runtime: containerRuntimeState,
+            sandboxes: sandboxes,
+            traces: sandboxTraces
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try? encoder.encode(payload)
     }
 }
 

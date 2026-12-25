@@ -26,6 +26,7 @@ public struct LimenRootCommand: AsyncParsableCommand {
           limen security scan --pid 1234 --json     NEON IOC scan + entitlements + SHA-256
           limen defense nids --pcap out.pcap        JA3, DGA, beaconing, SYN scan & ARP
           limen defense block-ip 198.51.100.42 --dry-run
+          limen sandbox run --preset airgapped --dry-run
           limen net analyze --json                  Gateway, DNS, internet & Wi-Fi doctor
           limen pkt capture -i en0 -c 200 -w out.pcap
 
@@ -44,7 +45,7 @@ public struct LimenRootCommand: AsyncParsableCommand {
                          and killing/freezing foreign-owned PIDs.
           Exit codes: 0 success • 1 error/blocked/sudo-needed • 2 drift/validation • 64 usage
         """,
-        version: "1.4.0",
+        version: "1.5.0",
         groupedSubcommands: [
             CommandGroup(
                 name: "Overview & Agent Discovery",
@@ -59,6 +60,12 @@ public struct LimenRootCommand: AsyncParsableCommand {
                 subcommands: [
                     SecurityCommand.self,
                     DefenseCommand.self,
+                ]
+            ),
+            CommandGroup(
+                name: "Agent Sandboxes (Apple Container)",
+                subcommands: [
+                    SandboxCommand.self,
                 ]
             ),
             CommandGroup(

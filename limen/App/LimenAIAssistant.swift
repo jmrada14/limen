@@ -81,7 +81,7 @@ enum AppleFMAvailability: Equatable {
     var detailText: String {
         switch self {
         case .available:
-            return "100% local on-device inference via Apple Foundation Models with 7 live defensive tools & human-approved containment playbooks."
+            return "100% local on-device inference via Apple Foundation Models with 8 live defensive tools & human-approved containment playbooks."
         case .unavailable(let reason):
             return reason
         }
@@ -449,6 +449,30 @@ final class LimenAIToolBridge {
         return Self.clamp(lines.joined(separator: "\n"))
     }
 
+    func inspectSandboxes(filter: String) async -> String {
+        onToolCall?("inspect_sandboxes")
+        guard let store = desktopStore else { return "Telemetry store unavailable." }
+
+        let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var lines: [String] = []
+        lines.append("Apple Container Runtime: \(store.containerRuntimeState.status.rawValue) | Total=\(store.sandboxes.count) | Running=\(store.runningSandboxCount)")
+
+        let matching = store.sandboxes.filter { s in
+            q.isEmpty || s.id.lowercased().contains(q) || (s.agentId?.lowercased().contains(q) ?? false) || (s.preset?.lowercased().contains(q) ?? false)
+        }
+        for s in matching.prefix(8) {
+            lines.append("- \(s.id) [\(s.status)] preset=\(s.preset ?? "-") agent=\(s.agentId ?? "-") ip=\(s.ipAddress ?? "-") net=\(s.networkName ?? "-") ro=\(s.readOnlyRootFS)")
+        }
+        let recentTraces = store.sandboxTraces.filter { q.isEmpty || $0.sandboxName.lowercased().contains(q) }.prefix(4)
+        if !recentTraces.isEmpty {
+            lines.append("Recent Traces:")
+            for ev in recentTraces {
+                lines.append("- [\(ev.eventType.rawValue)] \(ev.sandboxName): \(ev.summary.prefix(80))")
+            }
+        }
+        return Self.clamp(lines.joined(separator: "\n"))
+    }
+
     private static func clamp(_ text: String, maxChars: Int = 880) -> String {
         guard text.count > maxChars else { return text }
         return String(text.prefix(maxChars - 16)) + "\n...(truncated)"
@@ -570,6 +594,22 @@ private struct ScanProcessIOCsTool: Tool {
         await bridge.scanProcessIOCs(pid: arguments.pid, nameQuery: arguments.nameQuery)
     }
 }
+
+private struct InspectSandboxesTool: Tool {
+    let name = "inspect_sandboxes"
+    let description = "Inspect native Apple Container runtime status, active AI agent sandboxes (preset, agent ID, vmnet IP, RO rootfs, limits), and recent sandbox trace events."
+    let bridge: LimenAIToolBridge
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Optional filter by sandbox name, agent ID, or preset; empty string for all")
+        var filter: String
+    }
+
+    @concurrent func call(arguments: Arguments) async throws -> String {
+        await bridge.inspectSandboxes(filter: arguments.filter)
+    }
+}
 #endif
 
 // MARK: - Assistant ViewModel
@@ -589,7 +629,7 @@ final class LimenAIAssistant: ObservableObject {
 
     private static let systemInstructions = """
     You are Limen AI, a concise defensive network security assistant running locally on macOS Apple Silicon.
-    You have 7 live read-only local tools:
+    You have 8 live read-only local tools:
     - inspect_process (PID or name -> ancestry, code signature, SHA-256, sockets)
     - inspect_port (port number or 0 for all LAN-exposed listening ports)
     - query_connections (filter by process/IP/host/port or empty for top external)
@@ -597,7 +637,8 @@ final class LimenAIAssistant: ObservableObject {
     - inspect_host_security ('hardening', 'persistence', 'baseline', or 'all')
     - inspect_active_defense ('nids', 'intel', 'privacy', 'fim', 'logs', or 'all')
     - scan_process_iocs (PID or name -> NEON signature scan, SHA-256 intel, risky entitlements)
-    Always call the relevant tool when asked about a specific PID, process, port, connection, packet filter, hardening control, LaunchAgent/Daemon, NIDS alert, FIM event, or IOC scan.
+    - inspect_sandboxes (filter or empty -> Apple Container runtime, agent VMs, vmnet IPs & trace ledger)
+    Always call the relevant tool when asked about a specific PID, process, port, connection, packet filter, hardening control, LaunchAgent/Daemon, NIDS alert, FIM event, IOC scan, or agent sandbox.
     Rules:
     - Be concise, accurate, and actionable. Only cite facts returned in the snapshot or tool output.
     - Distinguish localhost-only from LAN-exposed ports and Apple-signed services from unsigned/ad-hoc binaries.
@@ -673,6 +714,7 @@ final class LimenAIAssistant: ObservableObject {
             InspectHostSecurityTool(bridge: toolBridge),
             InspectActiveDefenseTool(bridge: toolBridge),
             ScanProcessIOCsTool(bridge: toolBridge),
+            InspectSandboxesTool(bridge: toolBridge),
         ]
     }
 
@@ -839,7 +881,7 @@ final class LimenAIAssistant: ObservableObject {
         packetStore: PacketAnalyzerStore
     ) -> String {
         var lines: [String] = []
-        lines.append("Score: \(desktopStore.defensiveScore)/100 | Procs: \(desktopStore.processes.count) | Listening: \(desktopStore.listeningPortCount) | External: \(desktopStore.externalConnectionCount) | Drifts: \(desktopStore.baselineDrifts.count)")
+        lines.append("Score: \(desktopStore.defensiveScore)/100 | Procs: \(desktopStore.processes.count) | Listening: \(desktopStore.listeningPortCount) | External: \(desktopStore.externalConnectionCount) | Drifts: \(desktopStore.baselineDrifts.count) | Sandboxes: \(desktopStore.runningSandboxCount)/\(desktopStore.sandboxes.count)")
         if let hardening = desktopStore.hardeningReport {
             lines.append("Hardening: \(hardening.score)/100 (\(hardening.passingCount) pass, \(hardening.warningCount) warn, \(hardening.failingCount) fail)")
         }

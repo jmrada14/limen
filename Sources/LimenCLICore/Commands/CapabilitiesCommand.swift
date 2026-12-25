@@ -122,6 +122,19 @@ public struct CapabilitiesCommand: AsyncParsableCommand {
                 ]
             ),
             CommandCapabilityDescriptor(
+                name: "sandbox",
+                category: "Agent Sandboxes (Apple Container)",
+                summary: "Create, configure, exec, trace, and PF-quarantine native Apple Container VMs as controllable AI agent sandboxes.",
+                supportsJSON: true,
+                requiresSudo: "no (PF quarantine apply only; --dry-run is unprivileged)",
+                safeAgentExamples: [
+                    "limen sandbox system status --json",
+                    "limen sandbox presets --json",
+                    "limen sandbox run --preset workspace-ro --workspace . --dry-run --json",
+                    "limen sandbox trace --limit 20 --json",
+                ]
+            ),
+            CommandCapabilityDescriptor(
                 name: "net",
                 category: "Network, Wi-Fi & Packet Analysis",
                 summary: "Active connections (with optional reverse DNS), interface counters/rates, stats, diagnostics, and TCP/ICMP ping.",
@@ -198,7 +211,7 @@ public struct CapabilitiesCommand: AsyncParsableCommand {
         ]
 
         return LimenCapabilitiesManifest(
-            version: "1.4.0",
+            version: "1.5.0",
             os: osName,
             hardware: PacketParallelEngine.hardwareProfile,
             isRoot: geteuid() == 0,

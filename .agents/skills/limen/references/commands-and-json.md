@@ -2,7 +2,7 @@
 
 ## Global Options & Environment
 
-- `--version`: Prints CLI version (`1.4.0`).
+- `--version`: Prints CLI version (`1.5.0`).
 - `-h, --help` / `limen help <subcommand>`: Shows categorized help and examples.
 - `LIMEN_JSON_COMPACT=1`: Switches all `--json` output to single-line sorted
   JSON (same as `--compact` on `status`, `security audit`, and `capabilities`).
@@ -15,6 +15,7 @@
 | :--- | :--- |
 | `~/Library/Application Support/Limen/known-good-baseline.json` | Saved LAN-exposed ports and persistence SHA-256 baseline (`limen security baseline`). |
 | `~/Library/Application Support/Limen/custom-iocs.json` | Custom offline Threat Intelligence indicators (`limen defense ioc`). |
+| `~/Library/Application Support/Limen/sandbox-traces.jsonl` | Persistent NDJSON action & `exec` trace ledger for Apple Container agent sandboxes (`limen sandbox trace`). |
 
 ## Command Groups
 
@@ -47,7 +48,22 @@
   - `resume <pid>`: `--json`. Resumes PID with `SIGCONT`.
   - `ioc list|add|remove|match`: `--type <ip|cidr|domain|sha256|ja3>`, `--value`, `--label`, `--severity`, `--json`.
 
-### 3. Network, Wi-Fi & Packet Analysis
+### 3. Agent Sandboxes (Apple Container)
+- **`limen sandbox`** *(aliases: `sbx`, `container`)*:
+  - `system <status|start|stop>`: Starts with `--enable-kernel-install` by default (pass `--no-kernel-install` to opt out).
+  - `presets`: Lists `airgapped`, `workspace-ro`, `workspace-rw`, and `custom` isolation profiles.
+  - `run`: `--preset`, `--name`, `--image`, `--agent`, `--session`, `--purpose`, `--cpus`, `--memory-mb`, `--workspace`, `--mount <host:target[:ro|rw]>`, `--read-only`/`--writable-rootfs`, `--network <internal|default|name>`, `--no-dns`, `--dns`, `--publish`, `--cap-drop`, `--cap-add`, `--env`, `--workdir`, `--user`, `--rosetta`, `--ssh`, `--rm`, `--create-only`, `--dry-run`, `--json`, trailing init command.
+  - `list` *(alias: `ls`, default)*: `-a/--all`, `--managed-only`, `--no-stats`, `--json`.
+  - `inspect <name>`: `--json`.
+  - `exec <name> [--workdir] [--user] [--env] [--agent] [--session] [--timeout] [--json] -- <cmd...>`.
+  - `logs <name>`: `--tail <N>`, `--boot`, `--json`.
+  - `stats [<name>]`: `--json`.
+  - `stop <name>`: `-t/--time <sec>`, `--json`.
+  - `rm <name>` *(alias: `delete`)*: `-f/--force`, `-y/--yes`, `--json`.
+  - `quarantine <name>`: `--dry-run`, `--json`. Resolves the VM's `vmnet` IP and applies a PF block rule inside `com.apple/limen.defense`.
+  - `trace [<name>]`: `--agent`, `-l/--limit`, `--clear`, `--json`.
+
+### 4. Network, Wi-Fi & Packet Analysis
 - **`limen net`**:
   - `connections` *(default)*: `--state`, `--pid`, `--process`, `--proto <tcp|udp>`, `--resolve`, `-l/--limit`, `--json`.
   - `interfaces`: `--up-only`, `-r/--rates`, `--json`.
@@ -59,7 +75,7 @@
 - **`limen nm`** *(alias: `netmon`)*:
   - `--once --json` for non-interactive agent snapshots.
 
-### 4. Ports & Process Control
+### 5. Ports & Process Control
 - **`limen ports`**:
   - `list` *(default)*: `-a/--all`, `--proto`, `--pid`, `-s/--search`, `--closable`, `--lan-only`, `--sort`, `--json`.
   - `info <port>`: `--proto`, `--json`. Includes `isLANExposed` and `binaryTrust`.
