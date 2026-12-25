@@ -225,4 +225,131 @@ final class AgentSandboxTests: XCTestCase {
         store.clear()
         XCTAssertTrue(store.load(limit: 10).isEmpty)
     }
+
+    func testSandboxNetworkPolicyPFCompilationAndAntiSSRF() {
+        let policy = SandboxNetworkPolicy(
+            sandboxName: "agent-net-1",
+            vmIPAddress: "192.168.64.9",
+            gatewayIP: "192.168.64.1",
+            egressMode: .httpsOnly,
+            blockPrivateLAN: true,
+            allowDNS: true,
+            rules: [
+                SandboxNetworkRule(action: .block, direction: .egress, target: "any", port: 22, proto: "tcp"),
+                SandboxNetworkRule(action: .allow, direction: .egress, target: "api.github.com", resolvedIPs: ["140.82.112.6"], port: 443, proto: "tcp"),
+            ]
+        )
+
+        let pfLines = policy.renderPFRules()
+        XCTAssertTrue(pfLines.contains("block drop quick proto tcp from 192.168.64.9 to any port = 22"))
+        XCTAssertTrue(pfLines.contains("pass quick proto { tcp, udp } from 192.168.64.9 to 192.168.64.1 port = 53 keep state"))
+        XCTAssertTrue(pfLines.contains("block drop quick from 192.168.64.9 to 10.0.0.0/8"))
+        XCTAssertTrue(pfLines.contains("block drop quick from 192.168.64.9 to 192.168.0.0/16"))
+        XCTAssertTrue(pfLines.contains("pass quick proto tcp from 192.168.64.9 to 140.82.112.6 port = 443 keep state"))
+        XCTAssertTrue(pfLines.contains("pass quick proto tcp from 192.168.64.9 to any port = 443 keep state"))
+        XCTAssertEqual(pfLines.last, "block drop quick from 192.168.64.9 to any")
+
+        // Verify combined anchor integration with host rules.
+        let hostRule = FirewallBlockRule(kind: .blockIP, target: "198.51.100.42", proto: "any", reason: "test")
+        let anchor = FirewallContainmentService.renderPFAnchorRules(
+            rules: [hostRule],
+            lockdownEnabled: false,
+            sandboxPolicies: [policy]
+        )
+        XCTAssertTrue(anchor.contains("block drop in quick from 198.51.100.42 to any"))
+        XCTAssertTrue(anchor.contains("from 192.168.64.9 to 140.82.112.6 port = 443"))
+
+        // Verify quarantine mode drops all inbound and outbound traffic.
+        let quarantined = SandboxNetworkPolicy(
+            sandboxName: "agent-q",
+            vmIPAddress: "192.168.64.10",
+            egressMode: .quarantined
+        )
+        let qLines = quarantined.renderPFRules()
+        XCTAssertTrue(qLines.contains("block drop quick from 192.168.64.10 to any"))
+        XCTAssertTrue(qLines.contains("block drop quick from any to 192.168.64.10"))
+    }
+
+    func testSandboxNetworkRuleSpecParsingAndValidation() throws {
+        let r1 = try SandboxNetworkRule.parseSpec("api.github.com:443", action: .allow).get()
+        XCTAssertEqual(r1.target, "api.github.com")
+        XCTAssertEqual(r1.port, 443)
+        XCTAssertEqual(r1.proto, "tcp")
+
+        let r2 = try SandboxNetworkRule.parseSpec("10.0.0.0/8", action: .block).get()
+        XCTAssertEqual(r2.target, "10.0.0.0/8")
+        XCTAssertNil(r2.port)
+        XCTAssertEqual(r2.proto, "any")
+
+        let r3 = try SandboxNetworkRule.parseSpec("*:53/udp", action: .allow).get()
+        XCTAssertTrue(r3.isAnyTarget)
+        XCTAssertEqual(r3.port, 53)
+        XCTAssertEqual(r3.proto, "udp")
+
+        if case .success = SandboxNetworkRule.parseSpec("bad;rm -rf /:443", action: .block) {
+            XCTFail("Expected metacharacter target to be rejected.")
+        }
+        if case .success = SandboxNetworkRule.parseSpec("api.github.com:99999", action: .allow) {
+            XCTFail("Expected out-of-range port to be rejected.")
+        }
+    }
+
+    func testSandboxNetworkPolicyStorePersistence() {
+        let storeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("limen-netpol-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storeURL) }
+
+        let store = SandboxNetworkPolicyStore(fileURL: storeURL)
+        let p1 = SandboxNetworkPolicy(sandboxName: "sbx-a", vmIPAddress: "192.168.64.5", egressMode: .allowlist, blockPrivateLAN: true)
+        store.upsert(p1)
+        XCTAssertEqual(store.loadAll().count, 1)
+        XCTAssertEqual(store.policy(for: "sbx-a")?.egressMode, .allowlist)
+        XCTAssertEqual(store.policy(for: "sbx-a")?.blockPrivateLAN, true)
+
+        store.remove(sandboxName: "sbx-a")
+        XCTAssertTrue(store.loadAll().isEmpty)
+    }
+
+    func testParseContainerNetworksJSONAndDNSSocketArgs() throws {
+        let json = """
+        [
+          {
+            "id": "default",
+            "state": "running",
+            "config": { "mode": "nat" },
+            "status": { "ipv4Subnet": "192.168.64.0/24", "ipv4Gateway": "192.168.64.1" }
+          },
+          {
+            "id": "limen-internal",
+            "state": "running",
+            "config": { "internal": true },
+            "status": { "ipv4Subnet": "10.88.0.0/24", "ipv4Gateway": "10.88.0.1" }
+          }
+        ]
+        """
+        let nets = AppleContainerNetwork.parseNetworksJSON(Data(json.utf8))
+        XCTAssertEqual(nets.count, 2)
+        XCTAssertEqual(nets[0].id, "default")
+        XCTAssertFalse(nets[0].isInternal)
+        XCTAssertEqual(nets[1].id, "limen-internal")
+        XCTAssertTrue(nets[1].isInternal)
+        XCTAssertEqual(nets[1].subnet, "10.88.0.0/24")
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("limen-sock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        var cfg = AgentSandboxConfig.fromPreset(.workspaceRW, name: "sbx-dns")
+        cfg.dnsDomain = "sandbox.local"
+        cfg.dnsSearchDomains = ["dev.local"]
+        cfg.publishedSockets = [SandboxSocketPublish(hostPath: tmpDir.appendingPathComponent("app.sock").path, containerPath: "/run/app.sock")]
+
+        let args = try AppleContainerService.buildContainerArguments(for: cfg, startImmediately: true)
+        XCTAssertTrue(args.contains("--dns-domain"))
+        XCTAssertTrue(args.contains("sandbox.local"))
+        XCTAssertTrue(args.contains("--dns-search"))
+        XCTAssertTrue(args.contains("dev.local"))
+        XCTAssertTrue(args.contains("--publish-socket"))
+    }
 }

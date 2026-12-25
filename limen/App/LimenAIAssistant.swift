@@ -455,13 +455,16 @@ final class LimenAIToolBridge {
 
         let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var lines: [String] = []
-        lines.append("Apple Container Runtime: \(store.containerRuntimeState.status.rawValue) | Total=\(store.sandboxes.count) | Running=\(store.runningSandboxCount)")
+        lines.append("Apple Container Runtime: \(store.containerRuntimeState.status.rawValue) | Total=\(store.sandboxes.count) | Running=\(store.runningSandboxCount) | Networks=\(store.containerNetworks.count) | PFPolicies=\(store.sandboxPolicies.count)")
 
         let matching = store.sandboxes.filter { s in
             q.isEmpty || s.id.lowercased().contains(q) || (s.agentId?.lowercased().contains(q) ?? false) || (s.preset?.lowercased().contains(q) ?? false)
         }
         for s in matching.prefix(8) {
-            lines.append("- \(s.id) [\(s.status)] preset=\(s.preset ?? "-") agent=\(s.agentId ?? "-") ip=\(s.ipAddress ?? "-") net=\(s.networkName ?? "-") ro=\(s.readOnlyRootFS)")
+            let pol = store.sandboxPolicies[s.id]
+            let polTag = pol.map { " fw=\($0.egressMode.rawValue)(lanBlock=\($0.blockPrivateLAN),rules=\($0.rules.count))" } ?? ""
+            let portsTag = s.publishedPorts.isEmpty ? "" : " ports=[\(s.publishedPorts.joined(separator: ","))]"
+            lines.append("- \(s.id) [\(s.status)] preset=\(s.preset ?? "-") agent=\(s.agentId ?? "-") ip=\(s.ipAddress ?? "-") net=\(s.networkName ?? "-") ro=\(s.readOnlyRootFS)\(portsTag)\(polTag)")
         }
         let recentTraces = store.sandboxTraces.filter { q.isEmpty || $0.sandboxName.lowercased().contains(q) }.prefix(4)
         if !recentTraces.isEmpty {

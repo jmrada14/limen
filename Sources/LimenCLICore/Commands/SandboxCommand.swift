@@ -26,6 +26,8 @@ public struct SandboxCommand: AsyncParsableCommand {
           limen sandbox exec agent-sbx-demo --agent coder -- uname -a
           limen sandbox logs agent-sbx-demo --tail 50
           limen sandbox quarantine agent-sbx-demo --dry-run --json
+          limen sandbox network list --json
+          limen sandbox net-policy set agent-sbx-demo --mode https-only --block-lan --dry-run --json
           limen sandbox trace --limit 20 --json
           limen sandbox rm agent-sbx-demo --force -y --json
 
@@ -47,6 +49,8 @@ public struct SandboxCommand: AsyncParsableCommand {
             SandboxStopCommand.self,
             SandboxRemoveCommand.self,
             SandboxQuarantineCommand.self,
+            SandboxNetworkCommand.self,
+            SandboxNetPolicyCommand.self,
             SandboxTraceCommand.self,
         ],
         defaultSubcommand: SandboxListCommand.self,
@@ -270,8 +274,29 @@ public struct SandboxRunCommand: AsyncParsableCommand {
     @Option(name: .long, help: "DNS nameserver IP (repeatable).")
     var dns: [String] = []
 
+    @Option(name: .long, help: "Default DNS domain inside the sandbox (--dns-domain).")
+    var dnsDomain: String?
+
+    @Option(name: .long, help: "DNS search domain (repeatable, --dns-search).")
+    var dnsSearch: [String] = []
+
     @Option(name: .long, help: "Publish port as [host-ip:]host:container[/tcp|udp] (repeatable, default host-ip 127.0.0.1).")
     var publish: [String] = []
+
+    @Option(name: .long, help: "Publish host Unix socket into container as <host-path>:<container-path> (repeatable).")
+    var publishSocket: [String] = []
+
+    @Option(name: .long, help: "Initial PF egress mode saved for this sandbox: unrestricted, https-only, allowlist, quarantined.")
+    var egress: SandboxEgressModeArg?
+
+    @Flag(name: .long, help: "Attach Anti-SSRF private LAN block policy (10/8, 172.16/12, 192.168/16, 169.254/16).")
+    var blockLan: Bool = false
+
+    @Option(name: .long, help: "Attach an initial outbound ALLOW rule as <target>[:port[/proto]] (repeatable).")
+    var allowEgress: [String] = []
+
+    @Option(name: .long, help: "Attach an initial outbound BLOCK rule as <target>[:port[/proto]] (repeatable).")
+    var blockEgress: [String] = []
 
     @Option(name: .long, help: "Linux capability to drop (repeatable, e.g. ALL, CAP_NET_RAW).")
     var capDrop: [String] = []
@@ -347,6 +372,14 @@ public struct SandboxRunCommand: AsyncParsableCommand {
             config.disableDNS = false
             config.dnsServers = dns
         }
+        if let dnsDomain, !dnsDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            config.disableDNS = false
+            config.dnsDomain = dnsDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !dnsSearch.isEmpty {
+            config.disableDNS = false
+            config.dnsSearchDomains = dnsSearch
+        }
 
         for spec in mount {
             let parsed = try SandboxCLIHelpers.parseMountSpec(spec)
@@ -355,6 +388,31 @@ public struct SandboxRunCommand: AsyncParsableCommand {
         for spec in publish {
             let parsed = try SandboxCLIHelpers.parsePublishSpec(spec)
             config.publishedPorts.append(parsed)
+        }
+        for spec in publishSocket {
+            let parts = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+                throw ValidationError("Invalid --publish-socket '\(spec)'. Expected <host-path>:<container-path>.")
+            }
+            config.publishedSockets.append(SandboxSocketPublish(hostPath: parts[0], containerPath: parts[1]))
+        }
+
+        var initialPolicy: SandboxNetworkPolicy? = nil
+        if egress != nil || blockLan || !allowEgress.isEmpty || !blockEgress.isEmpty {
+            var rules: [SandboxNetworkRule] = []
+            for spec in allowEgress {
+                rules.append(try SandboxNetworkRule.parseSpec(spec, action: .allow, direction: .egress).get())
+            }
+            for spec in blockEgress {
+                rules.append(try SandboxNetworkRule.parseSpec(spec, action: .block, direction: .egress).get())
+            }
+            initialPolicy = SandboxNetworkPolicy(
+                sandboxName: resolvedName,
+                egressMode: egress?.modelValue ?? .unrestricted,
+                blockPrivateLAN: blockLan,
+                allowDNS: !config.disableDNS,
+                rules: rules
+            ).resolvingHostTargets()
         }
         if !capDrop.isEmpty { config.dropCapabilities = capDrop }
         if !capAdd.isEmpty { config.addCapabilities = capAdd }
@@ -380,15 +438,32 @@ public struct SandboxRunCommand: AsyncParsableCommand {
         )
         switch res {
         case .success(let launch):
+            if !launch.dryRun, var pol = initialPolicy {
+                if case .success(let inst) = AppleContainerService.inspectSandbox(name: launch.name) {
+                    pol.vmIPAddress = inst.ipAddress
+                    pol.gatewayIP = inst.gateway
+                }
+                SandboxNetworkPolicyStore.shared.upsert(pol)
+            }
             if json {
                 try JSONOutput.printJSON(launch)
             } else if launch.dryRun {
                 print("DRY RUN — policy valid (sha256: \(launch.configSHA256.prefix(16))…)")
                 print(launch.commandPreview)
+                if let pol = initialPolicy {
+                    let previewPF = pol.renderPFRules(overrideVMIP: "192.168.64.2", overrideGateway: "192.168.64.1")
+                    if !previewPF.isEmpty {
+                        print("\nPF POLICY PREVIEW (sample VM IP 192.168.64.2):")
+                        print(previewPF.joined(separator: "\n"))
+                    }
+                }
             } else {
                 print("Launched sandbox '\(launch.name)' [\(launch.preset.rawValue)] on network '\(launch.network)' (sha256: \(launch.configSHA256.prefix(16))…)")
                 if let out = launch.output, !out.isEmpty {
                     print(out)
+                }
+                if initialPolicy != nil {
+                    print("Saved per-sandbox PF network policy. Run `limen sandbox net-policy show \(launch.name)` or pass `--apply` with sudo to enforce.")
                 }
             }
         case .failure(let err):

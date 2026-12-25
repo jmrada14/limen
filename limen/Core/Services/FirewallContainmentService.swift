@@ -155,10 +155,11 @@ public enum FirewallContainmentService {
         return ipPart
     }
 
-    /// Compiles active containment rules and lockdown posture into strict `pf.conf(5)` syntax.
+    /// Compiles active containment rules, lockdown posture, and per-sandbox network policies into strict `pf.conf(5)` syntax.
     nonisolated public static func renderPFAnchorRules(
         rules: [FirewallBlockRule],
-        lockdownEnabled: Bool
+        lockdownEnabled: Bool,
+        sandboxPolicies: [SandboxNetworkPolicy] = []
     ) -> String {
         var lines: [String] = [
             "# Limen Active Defense PF Anchor (\(pfAnchorName))",
@@ -191,6 +192,16 @@ public enum FirewallContainmentService {
                 }
                 lines.append("pass in quick on lo0 proto \(pfProto) from any to any port = \(port)")
                 lines.append("block drop in quick on ! lo0 proto \(pfProto) from any to any port = \(port)")
+            }
+        }
+
+        let sortedPolicies = sandboxPolicies.sorted {
+            $0.sandboxName.localizedCaseInsensitiveCompare($1.sandboxName) == .orderedAscending
+        }
+        for policy in sortedPolicies {
+            let rendered = policy.renderPFRules()
+            if !rendered.isEmpty {
+                lines.append(contentsOf: rendered)
             }
         }
 
@@ -229,6 +240,7 @@ public enum FirewallContainmentService {
     nonisolated public static func applyAnchorRules(
         rules: [FirewallBlockRule],
         lockdownEnabled: Bool,
+        sandboxPolicies: [SandboxNetworkPolicy] = [],
         password: String?
     ) -> ContainmentActionResult {
         #if os(macOS)
@@ -237,8 +249,13 @@ public enum FirewallContainmentService {
         }
 
         let activeRules = rules.filter { !$0.isExpired }
-        let shouldFlush = activeRules.isEmpty && !lockdownEnabled
-        let rendered = renderPFAnchorRules(rules: activeRules, lockdownEnabled: lockdownEnabled)
+        let activeSandboxPolicies = sandboxPolicies.filter { !$0.renderPFRules().isEmpty }
+        let shouldFlush = activeRules.isEmpty && !lockdownEnabled && activeSandboxPolicies.isEmpty
+        let rendered = renderPFAnchorRules(
+            rules: activeRules,
+            lockdownEnabled: lockdownEnabled,
+            sandboxPolicies: activeSandboxPolicies
+        )
 
         var tempURL: URL?
         defer {
@@ -357,7 +374,8 @@ public enum FirewallContainmentService {
             } else if lockdownEnabled {
                 return .success("Emergency host lockdown active in PF anchor \(pfAnchorName).")
             } else {
-                return .success("Applied \(activeRules.count) rule(s) to PF anchor \(pfAnchorName).")
+                let totalCount = activeRules.count + activeSandboxPolicies.count
+                return .success("Applied \(totalCount) rule/policy set(s) to PF anchor \(pfAnchorName).")
             }
         }
 

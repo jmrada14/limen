@@ -124,13 +124,15 @@ public struct CapabilitiesCommand: AsyncParsableCommand {
             CommandCapabilityDescriptor(
                 name: "sandbox",
                 category: "Agent Sandboxes (Apple Container)",
-                summary: "Create, configure, exec, trace, and PF-quarantine native Apple Container VMs as controllable AI agent sandboxes.",
+                summary: "Create, configure, exec, trace, manage vmnet networks, and enforce per-sandbox PF egress/ingress policies for Apple Container VMs.",
                 supportsJSON: true,
-                requiresSudo: "no (PF quarantine apply only; --dry-run is unprivileged)",
+                requiresSudo: "no (PF quarantine/net-policy apply only; --dry-run is unprivileged)",
                 safeAgentExamples: [
                     "limen sandbox system status --json",
                     "limen sandbox presets --json",
-                    "limen sandbox run --preset workspace-ro --workspace . --dry-run --json",
+                    "limen sandbox run --preset workspace-ro --workspace . --block-lan --dry-run --json",
+                    "limen sandbox network list --json",
+                    "limen sandbox net-policy show --json",
                     "limen sandbox trace --limit 20 --json",
                 ]
             ),

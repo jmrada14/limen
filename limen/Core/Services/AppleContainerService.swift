@@ -157,7 +157,10 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
     public var customNetworkName: String
     public var disableDNS: Bool
     public var dnsServers: [String]
+    public var dnsDomain: String
+    public var dnsSearchDomains: [String]
     public var publishedPorts: [SandboxPortPublish]
+    public var publishedSockets: [SandboxSocketPublish]
     public var dropCapabilities: [String]
     public var addCapabilities: [String]
     public var environment: [String: String]
@@ -186,7 +189,10 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         customNetworkName: String = "",
         disableDNS: Bool = true,
         dnsServers: [String] = [],
+        dnsDomain: String = "",
+        dnsSearchDomains: [String] = [],
         publishedPorts: [SandboxPortPublish] = [],
+        publishedSockets: [SandboxSocketPublish] = [],
         dropCapabilities: [String] = ["ALL"],
         addCapabilities: [String] = [],
         environment: [String: String] = [:],
@@ -214,7 +220,10 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         self.customNetworkName = customNetworkName
         self.disableDNS = disableDNS
         self.dnsServers = dnsServers
+        self.dnsDomain = dnsDomain
+        self.dnsSearchDomains = dnsSearchDomains
         self.publishedPorts = publishedPorts
+        self.publishedSockets = publishedSockets
         self.dropCapabilities = dropCapabilities
         self.addCapabilities = addCapabilities
         self.environment = environment
@@ -368,11 +377,17 @@ public struct AgentSandboxConfig: Codable, Equatable, Sendable {
         parts.append("network=\(effectiveNetworkName)")
         parts.append("noDNS=\(disableDNS)")
         parts.append("dns=\(dnsServers.sorted().joined(separator: ","))")
+        if !dnsDomain.isEmpty { parts.append("dnsDomain=\(dnsDomain)") }
+        if !dnsSearchDomains.isEmpty { parts.append("dnsSearch=\(dnsSearchDomains.sorted().joined(separator: ","))") }
         parts.append("tmpfs=\(tmpfsPaths.sorted().joined(separator: ","))")
         let mountSpecs = mounts.map { "\($0.hostPath):\($0.containerPath):\($0.readOnly ? "ro" : "rw")" }.sorted()
         parts.append("mounts=\(mountSpecs.joined(separator: ";"))")
         let portSpecs = publishedPorts.map { "\($0.hostAddress):\($0.hostPort):\($0.containerPort)/\($0.proto.lowercased())" }.sorted()
         parts.append("ports=\(portSpecs.joined(separator: ";"))")
+        if !publishedSockets.isEmpty {
+            let sockSpecs = publishedSockets.map { "\($0.hostPath):\($0.containerPath)" }.sorted()
+            parts.append("sockets=\(sockSpecs.joined(separator: ";"))")
+        }
         parts.append("capDrop=\(dropCapabilities.map { $0.uppercased() }.sorted().joined(separator: ","))")
         parts.append("capAdd=\(addCapabilities.map { $0.uppercased() }.sorted().joined(separator: ","))")
         parts.append("workdir=\(workdir)")
@@ -490,6 +505,8 @@ public enum SandboxTraceEventType: String, CaseIterable, Codable, Equatable, Sen
     case deleted
     case pfQuarantined = "pf_quarantined"
     case pfReleased = "pf_released"
+    case networkPolicyUpdated = "net_policy_updated"
+    case networkAction = "network"
     case policyBlocked = "policy_blocked"
     case systemAction = "system"
 }
@@ -886,6 +903,16 @@ public enum AppleContainerService {
                 return .failure(.validationFailed("DNS server '\(dns)' is not a valid IPv4/IPv6 address."))
             }
         }
+        let dnsDom = config.dnsDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dnsDom.isEmpty && !SandboxNetworkPolicy.isValidHostname(dnsDom) {
+            return .failure(.validationFailed("DNS domain '\(config.dnsDomain)' is not a valid domain name."))
+        }
+        for searchDom in config.dnsSearchDomains {
+            let trimmed = searchDom.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard SandboxNetworkPolicy.isValidHostname(trimmed) else {
+                return .failure(.validationFailed("DNS search domain '\(searchDom)' is not a valid domain name."))
+            }
+        }
 
         for pub in config.publishedPorts {
             guard pub.hostPort > 0 && pub.containerPort > 0 else {
@@ -898,6 +925,17 @@ public enum AppleContainerService {
             let addr = pub.hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
             if !addr.isEmpty && !isValidIP(addr) {
                 return .failure(.validationFailed("Published host IP '\(pub.hostAddress)' is invalid."))
+            }
+        }
+
+        for sock in config.publishedSockets {
+            let hostDir = (sock.hostPath as NSString).deletingLastPathComponent
+            if case .failure(let err) = validateHostMountPath(hostDir) {
+                return .failure(err)
+            }
+            let target = sock.containerPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard target.hasPrefix("/"), !target.contains(":"), !target.contains(",") else {
+                return .failure(.validationFailed("Published socket container path '\(sock.containerPath)' must be absolute with no ':' or ','."))
             }
         }
 
@@ -970,6 +1008,16 @@ public enum AppleContainerService {
             for dns in config.dnsServers {
                 args.append(contentsOf: ["--dns", dns.trimmingCharacters(in: .whitespacesAndNewlines)])
             }
+            let dnsDom = config.dnsDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !dnsDom.isEmpty {
+                args.append(contentsOf: ["--dns-domain", dnsDom])
+            }
+            for searchDom in config.dnsSearchDomains {
+                let trimmed = searchDom.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    args.append(contentsOf: ["--dns-search", trimmed])
+                }
+            }
         }
 
         for pub in config.publishedPorts {
@@ -979,6 +1027,12 @@ public enum AppleContainerService {
                 ? "\(pub.hostPort):\(pub.containerPort)/\(proto)"
                 : "\(addr):\(pub.hostPort):\(pub.containerPort)/\(proto)"
             args.append(contentsOf: ["-p", spec])
+        }
+
+        for sock in config.publishedSockets {
+            let host = (sock.hostPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            let target = sock.containerPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            args.append(contentsOf: ["--publish-socket", "\(host):\(target)"])
         }
 
         for cap in config.dropCapabilities {
@@ -1459,6 +1513,104 @@ public enum AppleContainerService {
         return .failure(.commandFailed(err.isEmpty ? "Failed to create internal network '\(internalNetworkName)'." : err))
     }
 
+    // MARK: - Virtual Network Management (`container network`)
+
+    nonisolated public static func listNetworks() -> Result<[AppleContainerNetwork], SandboxServiceError> {
+        guard let bin = locateBinary() else {
+            return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
+        }
+        let res = runCommand(executable: bin, arguments: ["network", "list", "--format", "json"], timeoutSeconds: 10.0)
+        guard res.exitCode == 0 else {
+            let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(.commandFailed(err.isEmpty ? "container network list failed (exit \(res.exitCode))." : err))
+        }
+        return .success(AppleContainerNetwork.parseNetworksJSON(Data(res.stdout.utf8)))
+    }
+
+    nonisolated public static func createNetwork(
+        name: String,
+        internalOnly: Bool = true,
+        subnet: String? = nil,
+        subnetV6: String? = nil,
+        labels: [String: String] = [:]
+    ) -> Result<String, SandboxServiceError> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let nameRegex = try? NSRegularExpression(pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$"),
+              nameRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: trimmed.utf16.count)) != nil else {
+            return .failure(.validationFailed("Network name '\(name)' must be 1–63 alphanumeric/._- characters."))
+        }
+        if let subnet, !subnet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanSub = subnet.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleanSub.contains("/"), FirewallContainmentService.validateIPOrCIDR(cleanSub) != nil else {
+                return .failure(.validationFailed("Invalid IPv4 subnet CIDR '\(subnet)' (example: 10.88.0.0/24)."))
+            }
+        }
+        if let subnetV6, !subnetV6.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanV6 = subnetV6.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleanV6.contains("/"), FirewallContainmentService.validateIPOrCIDR(cleanV6) != nil else {
+                return .failure(.validationFailed("Invalid IPv6 subnet prefix '\(subnetV6)'."))
+            }
+        }
+
+        guard let bin = locateBinary() else {
+            return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
+        }
+
+        var args = ["network", "create"]
+        if internalOnly { args.append("--internal") }
+        if let subnet, !subnet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--subnet", subnet.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        if let subnetV6, !subnetV6.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--subnet-v6", subnetV6.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        var mergedLabels = labels
+        mergedLabels[managedLabelKey] = "true"
+        for key in mergedLabels.keys.sorted() {
+            args.append(contentsOf: ["--label", "\(key)=\(mergedLabels[key] ?? "")"])
+        }
+        args.append(trimmed)
+
+        let res = runCommand(executable: bin, arguments: args, timeoutSeconds: 15.0)
+        if res.exitCode == 0 {
+            AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+                sandboxName: "_network",
+                eventType: .networkAction,
+                summary: "Created \(internalOnly ? "internal" : "NAT") network '\(trimmed)'" + (subnet.map { " (\($0))" } ?? ""),
+                command: renderShellPreview(binaryPath: "container", arguments: args),
+                exitCode: res.exitCode,
+                durationMs: res.durationMs
+            ))
+            return .success("Created network '\(trimmed)' (\(internalOnly ? "internal host-only" : "NAT")).")
+        }
+        let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failure(.commandFailed(err.isEmpty ? "Failed to create network '\(trimmed)'." : err))
+    }
+
+    nonisolated public static func deleteNetwork(name: String) -> Result<String, SandboxServiceError> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "default" else {
+            return .failure(.validationFailed("Cannot delete the built-in 'default' network."))
+        }
+        guard let bin = locateBinary() else {
+            return .failure(.runtimeUnavailable("Apple `container` CLI is not installed."))
+        }
+        let res = runCommand(executable: bin, arguments: ["network", "delete", trimmed], timeoutSeconds: 15.0)
+        if res.exitCode == 0 {
+            AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+                sandboxName: "_network",
+                eventType: .networkAction,
+                summary: "Deleted network '\(trimmed)'",
+                command: "container network delete \(trimmed)",
+                exitCode: res.exitCode,
+                durationMs: res.durationMs
+            ))
+            return .success("Deleted network '\(trimmed)'.")
+        }
+        let err = (res.stderr + "\n" + res.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failure(.commandFailed(err.isEmpty ? "Failed to delete network '\(trimmed)'." : err))
+    }
+
     // MARK: - Fleet Operations
 
     nonisolated public static func listSandboxes(
@@ -1707,6 +1859,7 @@ public enum AppleContainerService {
         args.append(name)
         let res = runCommand(executable: bin, arguments: args, timeoutSeconds: 20.0)
         if res.exitCode == 0 {
+            SandboxNetworkPolicyStore.shared.remove(sandboxName: name)
             AppleContainerTraceStore.shared.record(SandboxTraceEvent(
                 sandboxName: name,
                 eventType: .deleted,

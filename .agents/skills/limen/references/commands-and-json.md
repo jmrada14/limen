@@ -16,6 +16,7 @@
 | `~/Library/Application Support/Limen/known-good-baseline.json` | Saved LAN-exposed ports and persistence SHA-256 baseline (`limen security baseline`). |
 | `~/Library/Application Support/Limen/custom-iocs.json` | Custom offline Threat Intelligence indicators (`limen defense ioc`). |
 | `~/Library/Application Support/Limen/sandbox-traces.jsonl` | Persistent NDJSON action & `exec` trace ledger for Apple Container agent sandboxes (`limen sandbox trace`). |
+| `~/Library/Application Support/Limen/sandbox-network-policies.json` | Saved per-sandbox PF firewall rules, egress modes, and Anti-SSRF LAN policies (`limen sandbox net-policy`). |
 
 ## Command Groups
 
@@ -52,7 +53,9 @@
 - **`limen sandbox`** *(aliases: `sbx`, `container`)*:
   - `system <status|start|stop>`: Starts with `--enable-kernel-install` by default (pass `--no-kernel-install` to opt out).
   - `presets`: Lists `airgapped`, `workspace-ro`, `workspace-rw`, and `custom` isolation profiles.
-  - `run`: `--preset`, `--name`, `--image`, `--agent`, `--session`, `--purpose`, `--cpus`, `--memory-mb`, `--workspace`, `--mount <host:target[:ro|rw]>`, `--read-only`/`--writable-rootfs`, `--network <internal|default|name>`, `--no-dns`, `--dns`, `--publish`, `--cap-drop`, `--cap-add`, `--env`, `--workdir`, `--user`, `--rosetta`, `--ssh`, `--rm`, `--create-only`, `--dry-run`, `--json`, trailing init command.
+  - `run`: `--preset`, `--name`, `--image`, `--agent`, `--session`, `--purpose`, `--cpus`, `--memory-mb`, `--workspace`, `--mount <host:target[:ro|rw]>`, `--read-only`/`--writable-rootfs`, `--network <internal|default|name>`, `--no-dns`, `--dns`, `--dns-domain`, `--dns-search`, `--publish`, `--publish-socket`, `--egress <unrestricted|https-only|allowlist|quarantined>`, `--block-lan`, `--allow-egress`, `--block-egress`, `--cap-drop`, `--cap-add`, `--env`, `--workdir`, `--user`, `--rosetta`, `--ssh`, `--rm`, `--create-only`, `--dry-run`, `--json`, trailing init command.
+  - `network` *(alias: `net`)*: `list|ls`, `create <name> [--internal] [--subnet <cidr>] [--subnet-v6 <cidr>]`, `delete|rm <name> -y`.
+  - `net-policy` *(aliases: `fw`, `rules`, `firewall`)*: `show [<name>]`, `set <name> [--mode <unrestricted|https-only|allowlist|quarantined>] [--block-lan|--allow-lan] [--allow <target[:port[/proto]]>] [--block <target[:port[/proto]]>] [--dry-run|--apply]`, `add <name> --action <allow|block> --direction <egress|ingress|both> --target <target> [--port <p>] [--proto <tcp|udp|any>]`, `remove|rm <name> <rule-id>`, `clear <name>`.
   - `list` *(alias: `ls`, default)*: `-a/--all`, `--managed-only`, `--no-stats`, `--json`.
   - `inspect <name>`: `--json`.
   - `exec <name> [--workdir] [--user] [--env] [--agent] [--session] [--timeout] [--json] -- <cmd...>`.

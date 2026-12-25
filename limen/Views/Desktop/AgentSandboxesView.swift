@@ -39,7 +39,9 @@ struct AgentSandboxesView: View {
     @State private var draftNetworkMode: SandboxNetworkMode = .internalOnly
     @State private var draftCustomNetwork: String = ""
     @State private var draftDisableDNS: Bool = true
-    @State private var draftDNSServer: String = "1.1.1.1"
+    @State private var draftDNSServersText: String = "1.1.1.1"
+    @State private var draftDNSDomain: String = ""
+    @State private var draftDNSSearchText: String = ""
     @State private var draftDropAllCaps: Bool = true
     @State private var draftDropRiskyCaps: Bool = true
     @State private var draftInitProcess: Bool = true
@@ -48,8 +50,10 @@ struct AgentSandboxesView: View {
     @State private var draftAutoRemove: Bool = false
     @State private var draftWorkdir: String = "/workspace"
     @State private var draftMounts: [SandboxMount] = []
-    @State private var draftHostPort: String = ""
-    @State private var draftContainerPort: String = ""
+    @State private var draftPorts: [SandboxPortPublish] = []
+    @State private var draftInitialEgressMode: SandboxEgressMode = .unrestricted
+    @State private var draftInitialBlockLAN: Bool = true
+    @State private var draftInitialRules: [SandboxNetworkRule] = []
     @State private var draftEnvLines: String = ""
     @State private var draftError: String?
 
@@ -60,11 +64,18 @@ struct AgentSandboxesView: View {
     enum SubTab: String, CaseIterable {
         case fleet = "Fleet & Inspector"
         case create = "Create Sandbox"
+        case networks = "Networks & Rules"
         case traces = "Trace Ledger"
     }
 
     private static let quickImages = ["alpine:latest", "ubuntu:24.04", "python:3.12-slim", "node:22-slim"]
     private static let memoryChoices = [512, 1024, 2048, 4096, 8192, 16384]
+    private static let quickPortPresets: [(label: String, host: UInt16, container: UInt16)] = [
+        ("8080→80", 8080, 80),
+        ("3000→3000", 3000, 3000),
+        ("8000→8000", 8000, 8000),
+        ("5173→5173", 5173, 5173),
+    ]
 
     private static func generateName() -> String {
         let suffix = Int(Date().timeIntervalSince1970) % 100_000
@@ -118,10 +129,10 @@ struct AgentSandboxesView: View {
             networkMode: draftNetworkMode,
             customNetworkName: draftCustomNetwork,
             disableDNS: draftDisableDNS,
-            dnsServers: (!draftDisableDNS && !draftDNSServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                ? [draftDNSServer.trimmingCharacters(in: .whitespacesAndNewlines)]
-                : [],
-            publishedPorts: parsedDraftPorts(),
+            dnsServers: draftDisableDNS ? [] : parsedCSVTokens(draftDNSServersText),
+            dnsDomain: draftDisableDNS ? "" : draftDNSDomain.trimmingCharacters(in: .whitespacesAndNewlines),
+            dnsSearchDomains: draftDisableDNS ? [] : parsedCSVTokens(draftDNSSearchText),
+            publishedPorts: draftPorts,
             dropCapabilities: draftDropAllCaps ? ["ALL"] : (draftDropRiskyCaps ? ["CAP_NET_RAW", "CAP_SYS_ADMIN"] : []),
             environment: parsedDraftEnv(),
             workdir: draftWorkdir,
@@ -136,13 +147,21 @@ struct AgentSandboxesView: View {
         return cfg
     }
 
-    private func parsedDraftPorts() -> [SandboxPortPublish] {
-        guard let hp = UInt16(draftHostPort.trimmingCharacters(in: .whitespaces)),
-              let cp = UInt16(draftContainerPort.trimmingCharacters(in: .whitespaces)),
-              hp > 0, cp > 0 else {
-            return []
-        }
-        return [SandboxPortPublish(hostAddress: "127.0.0.1", hostPort: hp, containerPort: cp, proto: "tcp")]
+    private var draftInitialPolicy: SandboxNetworkPolicy? {
+        let pol = SandboxNetworkPolicy(
+            sandboxName: draftName.trimmingCharacters(in: .whitespacesAndNewlines),
+            egressMode: draftInitialEgressMode,
+            blockPrivateLAN: draftInitialBlockLAN,
+            allowDNS: !draftDisableDNS,
+            rules: draftInitialRules
+        )
+        return pol.hasActiveRestrictions ? pol : nil
+    }
+
+    private func parsedCSVTokens(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private func parsedDraftEnv() -> [String: String] {
@@ -224,6 +243,15 @@ struct AgentSandboxesView: View {
                     fleetTab
                 case .create:
                     createTab
+                case .networks:
+                    SandboxNetworksAndRulesTab(
+                        store: store,
+                        actionFeedback: $actionFeedback,
+                        onSelectSandbox: { name in
+                            selectedSandboxID = name
+                            subTab = .fleet
+                        }
+                    )
                 case .traces:
                     tracesTab
                 }
@@ -247,7 +275,7 @@ struct AgentSandboxesView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 390)
+            .frame(width: 500)
 
             StatusPill(text: runtimeLabel, color: runtimeTint)
 
@@ -442,6 +470,12 @@ struct AgentSandboxesView: View {
                     if let net = s.networkName {
                         StatusPill(text: net.uppercased(), color: net == AppleContainerService.internalNetworkName ? .green : .orange)
                     }
+                    if let pol = store.sandboxPolicies[s.id], pol.hasActiveRestrictions {
+                        StatusPill(
+                            text: "PF: \(pol.egressMode.title.uppercased())",
+                            color: pol.egressMode == .quarantined ? .red : .teal
+                        )
+                    }
                     Spacer()
                 }
 
@@ -518,19 +552,66 @@ struct AgentSandboxesView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+
+                    Spacer()
+
+                    Button {
+                        cloneSandboxToCreator(s)
+                    } label: {
+                        Label("Clone Config", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
 
             if !s.mounts.isEmpty || !s.publishedPorts.isEmpty {
-                SectionCard(title: "Mounts & Ports") {
-                    ForEach(s.mounts, id: \.self) { m in
-                        Text(m).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                SectionCard(title: "Published Ports & Mounts") {
+                    if !s.publishedPorts.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(s.publishedPorts, id: \.self) { p in
+                                let isLocal = p.hasPrefix("127.0.0.1:") || p.hasPrefix("::1:")
+                                HStack(spacing: 8) {
+                                    StatusPill(
+                                        text: isLocal ? "LOCALHOST" : "LAN EXPOSED",
+                                        color: isLocal ? .green : .orange
+                                    )
+                                    Text(p)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .textSelection(.enabled)
+                                    Spacer()
+                                    if let url = publishedPortHTTPURL(p) {
+                                        Button("Open") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        Button("Copy URL") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                                            actionFeedback = "Copied \(url.absoluteString)"
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    ForEach(s.publishedPorts, id: \.self) { p in
-                        Text(p).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    if !s.mounts.isEmpty {
+                        if !s.publishedPorts.isEmpty { Divider() }
+                        ForEach(s.mounts, id: \.self) { m in
+                            Text(m).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        }
                     }
                 }
             }
+
+            SandboxNetworkPolicyEditorCard(
+                store: store,
+                sandbox: s,
+                actionFeedback: $actionFeedback
+            )
 
             SectionCard(title: "Traced Exec Console", subtitle: "Every command is logged to sandbox-traces.jsonl") {
                 HStack(spacing: 8) {
@@ -752,44 +833,172 @@ struct AgentSandboxesView: View {
                     }
                 }
 
-                SectionCard(title: "4. Network, DNS & Capabilities") {
+                SectionCard(title: "4. Network, Ports, DNS & Egress Rules") {
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
                         GridRow {
                             Text("Network").font(.caption).foregroundStyle(.secondary)
-                            HStack {
-                                Picker("", selection: $draftNetworkMode) {
-                                    ForEach(SandboxNetworkMode.allCases) { mode in
-                                        Text(mode.title).tag(mode)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Picker("", selection: $draftNetworkMode) {
+                                        ForEach(SandboxNetworkMode.allCases) { mode in
+                                            Text(mode.title).tag(mode)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 260)
+                                    if draftNetworkMode == .custom {
+                                        TextField("Network name", text: $draftCustomNetwork).textFieldStyle(.roundedBorder)
                                     }
                                 }
-                                .labelsHidden()
-                                .frame(width: 260)
-                                if draftNetworkMode == .custom {
-                                    TextField("Network name", text: $draftCustomNetwork).textFieldStyle(.roundedBorder)
+                                if draftNetworkMode == .custom && !store.containerNetworks.isEmpty {
+                                    HStack(spacing: 6) {
+                                        ForEach(store.containerNetworks) { net in
+                                            Button(net.id) { draftCustomNetwork = net.id }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.mini)
+                                        }
+                                    }
                                 }
                             }
                         }
                         GridRow {
                             Text("DNS").font(.caption).foregroundStyle(.secondary)
-                            HStack {
-                                Toggle("Disable DNS (--no-dns)", isOn: $draftDisableDNS).controlSize(.small)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Toggle("Disable DNS (--no-dns)", isOn: $draftDisableDNS).controlSize(.small)
+                                    Spacer()
+                                    Button("Cloudflare") {
+                                        draftDisableDNS = false
+                                        draftDNSServersText = "1.1.1.1, 1.0.0.1"
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    Button("Quad9") {
+                                        draftDisableDNS = false
+                                        draftDNSServersText = "9.9.9.9"
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    Button("System") {
+                                        draftDisableDNS = false
+                                        draftDNSServersText = ""
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                                 if !draftDisableDNS {
-                                    TextField("DNS IP", text: $draftDNSServer)
-                                        .textFieldStyle(.roundedBorder)
-                                        .frame(width: 160)
+                                    HStack(spacing: 8) {
+                                        TextField("DNS IPs (comma-separated)", text: $draftDNSServersText)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(.caption, design: .monospaced))
+                                        TextField("DNS domain (optional)", text: $draftDNSDomain)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 170)
+                                        TextField("Search domains", text: $draftDNSSearchText)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 160)
+                                    }
                                 }
                             }
                         }
                         GridRow {
-                            Text("Publish (127.0.0.1)").font(.caption).foregroundStyle(.secondary)
-                            HStack(spacing: 6) {
-                                TextField("Host port", text: $draftHostPort)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 90)
-                                Text(":")
-                                TextField("Container port", text: $draftContainerPort)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 110)
+                            Text("Published Ports").font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    ForEach(Self.quickPortPresets, id: \.label) { preset in
+                                        Button("+ \(preset.label)") {
+                                            addDraftPort(host: preset.host, container: preset.container)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    Button {
+                                        addDraftPort(host: 8080, container: 8080)
+                                    } label: {
+                                        Label("Add Port", systemImage: "plus")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                ForEach($draftPorts) { $pub in
+                                    HStack(spacing: 6) {
+                                        Picker("", selection: $pub.hostAddress) {
+                                            Text("127.0.0.1 (Local)").tag("127.0.0.1")
+                                            Text("0.0.0.0 (LAN)").tag("0.0.0.0")
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 130)
+
+                                        TextField("Host", value: $pub.hostPort, format: .number)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 72)
+                                            .font(.system(.caption, design: .monospaced))
+                                        Text("→").foregroundStyle(.secondary)
+                                        TextField("Container", value: $pub.containerPort, format: .number)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 72)
+                                            .font(.system(.caption, design: .monospaced))
+
+                                        Picker("", selection: $pub.proto) {
+                                            Text("tcp").tag("tcp")
+                                            Text("udp").tag("udp")
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 64)
+
+                                        if pub.hostAddress == "0.0.0.0" {
+                                            StatusPill(text: "LAN EXPOSED", color: .orange)
+                                        }
+
+                                        Button {
+                                            draftPorts.removeAll { $0.id == pub.id }
+                                        } label: {
+                                            Image(systemName: "trash").foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+                            }
+                        }
+                        GridRow {
+                            Text("Initial PF Policy").font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Picker("", selection: $draftInitialEgressMode) {
+                                        Text("Open + Rules").tag(SandboxEgressMode.unrestricted)
+                                        Text("HTTPS-Only").tag(SandboxEgressMode.httpsOnly)
+                                        Text("Allowlist Only").tag(SandboxEgressMode.allowlist)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+                                    .frame(width: 300)
+
+                                    Toggle("Block Private LAN (Anti-SSRF)", isOn: $draftInitialBlockLAN)
+                                        .controlSize(.small)
+                                }
+                                HStack(spacing: 6) {
+                                    ForEach(SandboxNetworkRuleTemplate.builtIn.prefix(4)) { tmpl in
+                                        Button("+ \(tmpl.title)") {
+                                            for r in tmpl.rules {
+                                                if !draftInitialRules.contains(where: { $0.target == r.target && $0.port == r.port && $0.action == r.action }) {
+                                                    var copy = r
+                                                    copy.id = String(UUID().uuidString.prefix(8)).lowercased()
+                                                    draftInitialRules.append(copy)
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    if !draftInitialRules.isEmpty {
+                                        Button("Clear (\(draftInitialRules.count))") {
+                                            draftInitialRules.removeAll()
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                    }
+                                }
                             }
                         }
                         GridRow {
@@ -988,8 +1197,13 @@ struct AgentSandboxesView: View {
     private func launchDraft(startImmediately: Bool) {
         draftError = nil
         let cfg = draftConfig
+        let initialPolicy = draftInitialPolicy
         Task {
-            let res = await store.createAgentSandbox(config: cfg, startImmediately: startImmediately)
+            let res = await store.createAgentSandbox(
+                config: cfg,
+                initialPolicy: initialPolicy,
+                startImmediately: startImmediately
+            )
             switch res {
             case .success(let launch):
                 selectedSandboxID = launch.name
@@ -1000,6 +1214,67 @@ struct AgentSandboxesView: View {
                 draftError = err.localizedDescription
             }
         }
+    }
+
+    private func addDraftPort(host: UInt16, container: UInt16) {
+        var candidateHost = host
+        while draftPorts.contains(where: { $0.hostPort == candidateHost }) && candidateHost < 65535 {
+            candidateHost += 1
+        }
+        draftPorts.append(SandboxPortPublish(hostAddress: "127.0.0.1", hostPort: candidateHost, containerPort: container, proto: "tcp"))
+    }
+
+    private func cloneSandboxToCreator(_ s: AgentSandboxInstance) {
+        draftName = Self.generateName()
+        draftImage = s.image
+        draftAgentId = s.agentId ?? "agent"
+        draftSessionId = s.sessionId ?? ""
+        draftPurpose = s.purpose ?? ""
+        if s.cpus > 0 { draftCPUs = min(32, max(1, s.cpus)) }
+        if s.memoryBytes > 0 {
+            let mb = Int(s.memoryBytes / (1024 * 1024))
+            draftMemoryMB = Self.memoryChoices.min(by: { abs($0 - mb) < abs($1 - mb) }) ?? 2048
+        }
+        draftReadOnlyRootFS = s.readOnlyRootFS
+        if let net = s.networkName {
+            if net == AppleContainerService.internalNetworkName {
+                draftNetworkMode = .internalOnly
+            } else if net == "default" {
+                draftNetworkMode = .defaultVMNet
+            } else {
+                draftNetworkMode = .custom
+                draftCustomNetwork = net
+            }
+        }
+        draftPorts = s.publishedPorts.compactMap { parsePublishedPortDisplay($0) }
+        if let pol = store.sandboxPolicies[s.id] {
+            draftInitialEgressMode = pol.egressMode == .quarantined ? .allowlist : pol.egressMode
+            draftInitialBlockLAN = pol.blockPrivateLAN
+            draftInitialRules = pol.rules
+        }
+        subTab = .create
+        actionFeedback = "Cloned '\(s.id)' into Create Sandbox — adjust ports/network and launch."
+    }
+
+    private func parsePublishedPortDisplay(_ raw: String) -> SandboxPortPublish? {
+        // Format: "127.0.0.1:8080->80/tcp"
+        let arrowParts = raw.components(separatedBy: "->")
+        guard arrowParts.count == 2 else { return nil }
+        let hostPart = arrowParts[0]
+        let containerPart = arrowParts[1]
+        guard let lastColon = hostPart.lastIndex(of: ":") else { return nil }
+        let addr = String(hostPart[..<lastColon])
+        guard let hp = UInt16(String(hostPart[hostPart.index(after: lastColon)...])) else { return nil }
+        let protoParts = containerPart.split(separator: "/")
+        guard let cpStr = protoParts.first, let cp = UInt16(cpStr) else { return nil }
+        let proto = protoParts.count > 1 ? String(protoParts[1]) : "tcp"
+        return SandboxPortPublish(hostAddress: addr, hostPort: hp, containerPort: cp, proto: proto)
+    }
+
+    private func publishedPortHTTPURL(_ raw: String) -> URL? {
+        guard let parsed = parsePublishedPortDisplay(raw), parsed.proto.lowercased() == "tcp" else { return nil }
+        let host = (parsed.hostAddress == "0.0.0.0" || parsed.hostAddress.isEmpty) ? "127.0.0.1" : parsed.hostAddress
+        return URL(string: "http://\(host):\(parsed.hostPort)")
     }
 
     private func exportAuditJSON() {
@@ -1021,6 +1296,7 @@ struct AgentSandboxesView: View {
         case .deleted: return .orange
         case .pfQuarantined, .policyBlocked: return .red
         case .pfReleased: return .teal
+        case .networkPolicyUpdated, .networkAction: return .indigo
         case .systemAction: return .purple
         }
     }

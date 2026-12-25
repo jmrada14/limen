@@ -257,6 +257,8 @@ final class LimenDesktopStore: ObservableObject {
         detail: "Checking Apple Container runtime…"
     )
     @Published var sandboxes: [AgentSandboxInstance] = []
+    @Published var containerNetworks: [AppleContainerNetwork] = []
+    @Published var sandboxPolicies: [String: SandboxNetworkPolicy] = [:]
     @Published var sandboxTraces: [SandboxTraceEvent] = []
     @Published var isRefreshingSandboxes: Bool = false
     @Published var isPerformingSandboxAction: Bool = false
@@ -267,6 +269,7 @@ final class LimenDesktopStore: ObservableObject {
 
     private var pendingFirewallRules: [FirewallBlockRule]?
     private var pendingLockdownState: Bool?
+    private var pendingSandboxPolicies: [SandboxNetworkPolicy]?
     private var pendingFirewallSuccessMessage: String?
 
     private let beaconingTracker = BeaconingTracker()
@@ -928,6 +931,7 @@ final class LimenDesktopStore: ObservableObject {
     private func applyFirewallState(
         rules: [FirewallBlockRule],
         lockdown: Bool,
+        sandboxPolicies overridePolicies: [SandboxNetworkPolicy]? = nil,
         description: String,
         successNote: String,
         password: String? = nil
@@ -935,8 +939,10 @@ final class LimenDesktopStore: ObservableObject {
         guard !isApplyingFirewall else { return }
         isApplyingFirewall = true
         firewallAuthError = nil
+        let effectivePolicies = overridePolicies ?? Array(self.sandboxPolicies.values)
         pendingFirewallRules = rules
         pendingLockdownState = lockdown
+        pendingSandboxPolicies = effectivePolicies
         pendingFirewallDescription = description
         pendingFirewallSuccessMessage = successNote
 
@@ -944,6 +950,7 @@ final class LimenDesktopStore: ObservableObject {
             let result = FirewallContainmentService.applyAnchorRules(
                 rules: rules,
                 lockdownEnabled: lockdown,
+                sandboxPolicies: effectivePolicies,
                 password: password
             )
             await MainActor.run { [weak self] in
@@ -957,6 +964,7 @@ final class LimenDesktopStore: ObservableObject {
                     self.firewallAuthError = nil
                     self.pendingFirewallRules = nil
                     self.pendingLockdownState = nil
+                    self.pendingSandboxPolicies = nil
                     self.statusBanner = successNote
                     self.appendTimelineEvent(SecurityTimelineEvent(
                         id: "tl-fw-\(UUID().uuidString)",
@@ -990,6 +998,7 @@ final class LimenDesktopStore: ObservableObject {
         applyFirewallState(
             rules: rules,
             lockdown: lockdown,
+            sandboxPolicies: pendingSandboxPolicies,
             description: pendingFirewallDescription,
             successNote: pendingFirewallSuccessMessage ?? "Updated PF anchor.",
             password: password
@@ -1002,6 +1011,7 @@ final class LimenDesktopStore: ObservableObject {
         firewallAuthError = nil
         pendingFirewallRules = nil
         pendingLockdownState = nil
+        pendingSandboxPolicies = nil
     }
 
     private func expireFirewallRulesIfNeeded() {
@@ -1387,19 +1397,38 @@ final class LimenDesktopStore: ObservableObject {
         isRefreshingSandboxes = true
         defer { isRefreshingSandboxes = false }
 
-        let result = await Task.detached(priority: .utility) { () -> (AppleContainerRuntimeState, [AgentSandboxInstance], [SandboxTraceEvent]) in
+        let result = await Task.detached(priority: .utility) { () -> (AppleContainerRuntimeState, [AgentSandboxInstance], [AppleContainerNetwork], [SandboxNetworkPolicy], [SandboxTraceEvent]) in
             let runtime = AppleContainerService.detectRuntime()
             let traces = AppleContainerTraceStore.shared.load(limit: 250)
+            var policies = SandboxNetworkPolicyStore.shared.loadAll()
             guard runtime.isReady else {
-                return (runtime, [], traces)
+                return (runtime, [], [], policies, traces)
             }
             let list = (try? AppleContainerService.listSandboxes(includeStopped: true, managedOnly: false, includeStats: true).get()) ?? []
-            return (runtime, list, traces)
+            let networks = (try? AppleContainerService.listNetworks().get()) ?? []
+
+            // Keep saved policy VM IPs & gateways synchronized with live running instances.
+            let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+            for i in policies.indices {
+                if let inst = byID[policies[i].sandboxName] {
+                    if let ip = inst.ipAddress, policies[i].vmIPAddress != ip {
+                        policies[i].vmIPAddress = ip
+                        SandboxNetworkPolicyStore.shared.upsert(policies[i])
+                    }
+                    if let gw = inst.gateway, policies[i].gatewayIP != gw {
+                        policies[i].gatewayIP = gw
+                        SandboxNetworkPolicyStore.shared.upsert(policies[i])
+                    }
+                }
+            }
+            return (runtime, list, networks, policies, traces)
         }.value
 
         self.containerRuntimeState = result.0
         self.sandboxes = result.1
-        self.sandboxTraces = result.2
+        self.containerNetworks = result.2
+        self.sandboxPolicies = Dictionary(uniqueKeysWithValues: result.3.map { ($0.sandboxName, $0) })
+        self.sandboxTraces = result.4
     }
 
     func startContainerService() async -> String {
@@ -1438,6 +1467,7 @@ final class LimenDesktopStore: ObservableObject {
 
     func createAgentSandbox(
         config: AgentSandboxConfig,
+        initialPolicy: SandboxNetworkPolicy? = nil,
         startImmediately: Bool = true
     ) async -> Result<SandboxLaunchResult, SandboxServiceError> {
         isPerformingSandboxAction = true
@@ -1448,6 +1478,19 @@ final class LimenDesktopStore: ObservableObject {
         }.value
 
         if case .success(let launch) = res {
+            if var policy = initialPolicy, policy.hasActiveRestrictions {
+                policy.sandboxName = launch.name
+                let savedPolicy = await Task.detached(priority: .userInitiated) { () -> SandboxNetworkPolicy in
+                    var resolved = policy.resolvingHostTargets()
+                    if case .success(let inst) = AppleContainerService.inspectSandbox(name: launch.name) {
+                        resolved.vmIPAddress = inst.ipAddress
+                        resolved.gatewayIP = inst.gateway
+                    }
+                    SandboxNetworkPolicyStore.shared.upsert(resolved)
+                    return resolved
+                }.value
+                sandboxPolicies[launch.name] = savedPolicy
+            }
             appendTimelineEvent(SecurityTimelineEvent(
                 id: "tl-sbx-launch-\(launch.name)-\(Int64(Date().timeIntervalSince1970))",
                 timestamp: Date(),
@@ -1552,11 +1595,13 @@ final class LimenDesktopStore: ObservableObject {
             statusBanner = "Sandbox '\(instance.id)' does not have a blockable vmnet IP."
             return
         }
-        requestBlockIP(
-            validIP,
-            duration: .oneHour,
-            reason: "Quarantined agent sandbox '\(instance.id)'"
-        )
+        var policy = sandboxPolicies[instance.id] ?? SandboxNetworkPolicy(sandboxName: instance.id)
+        policy.vmIPAddress = validIP
+        policy.gatewayIP = instance.gateway
+        policy.egressMode = .quarantined
+        SandboxNetworkPolicyStore.shared.upsert(policy)
+        sandboxPolicies[instance.id] = policy
+
         AppleContainerTraceStore.shared.record(SandboxTraceEvent(
             sandboxName: instance.id,
             agentId: instance.agentId,
@@ -1566,6 +1611,117 @@ final class LimenDesktopStore: ObservableObject {
             vmIPAddress: validIP
         ))
         sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+
+        applyFirewallState(
+            rules: firewallRules,
+            lockdown: isLockdownEnabled,
+            sandboxPolicies: Array(sandboxPolicies.values),
+            description: "Quarantine sandbox '\(instance.id)' (\(validIP)) in PF anchor \(FirewallContainmentService.pfAnchorName)",
+            successNote: "Quarantined sandbox '\(instance.id)' (\(validIP)) via PF."
+        )
+    }
+
+    func saveSandboxNetworkPolicy(_ draft: SandboxNetworkPolicy, applyPF: Bool) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+
+        let inst = sandboxes.first(where: { $0.id == draft.sandboxName })
+        var toSave = draft
+        if let ip = inst?.ipAddress { toSave.vmIPAddress = ip }
+        if let gw = inst?.gateway { toSave.gatewayIP = gw }
+
+        let resolved = await Task.detached(priority: .userInitiated) { () -> SandboxNetworkPolicy in
+            let updated = toSave.resolvingHostTargets()
+            SandboxNetworkPolicyStore.shared.upsert(updated)
+            AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+                sandboxName: updated.sandboxName,
+                agentId: inst?.agentId,
+                sessionId: inst?.sessionId,
+                eventType: updated.egressMode == .quarantined ? .pfQuarantined : .networkPolicyUpdated,
+                summary: "Saved network policy: mode=\(updated.egressMode.rawValue), blockLAN=\(updated.blockPrivateLAN), rules=\(updated.rules.count)",
+                vmIPAddress: updated.vmIPAddress
+            ))
+            return updated
+        }.value
+
+        sandboxPolicies[resolved.sandboxName] = resolved
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+
+        if applyPF {
+            applyFirewallState(
+                rules: firewallRules,
+                lockdown: isLockdownEnabled,
+                sandboxPolicies: Array(sandboxPolicies.values),
+                description: "Apply PF network policy for sandbox '\(resolved.sandboxName)' (\(resolved.egressMode.title))",
+                successNote: "Applied PF network policy for '\(resolved.sandboxName)'."
+            )
+            return "Saved policy for '\(resolved.sandboxName)' and requested PF enforcement."
+        }
+        return "Saved network policy for '\(resolved.sandboxName)' (\(resolved.rules.count) custom rule(s))."
+    }
+
+    func clearSandboxNetworkPolicy(sandboxName: String, applyPF: Bool) {
+        SandboxNetworkPolicyStore.shared.remove(sandboxName: sandboxName)
+        sandboxPolicies.removeValue(forKey: sandboxName)
+        AppleContainerTraceStore.shared.record(SandboxTraceEvent(
+            sandboxName: sandboxName,
+            eventType: .pfReleased,
+            summary: "Cleared per-sandbox PF network policy for '\(sandboxName)'"
+        ))
+        sandboxTraces = AppleContainerTraceStore.shared.load(limit: 250)
+        if applyPF {
+            applyFirewallState(
+                rules: firewallRules,
+                lockdown: isLockdownEnabled,
+                sandboxPolicies: Array(sandboxPolicies.values),
+                description: "Release PF network rules for sandbox '\(sandboxName)'",
+                successNote: "Released PF network policy for '\(sandboxName)'."
+            )
+        }
+    }
+
+    func applyAllSandboxPoliciesToPF() {
+        applyFirewallState(
+            rules: firewallRules,
+            lockdown: isLockdownEnabled,
+            sandboxPolicies: Array(sandboxPolicies.values),
+            description: "Apply \(sandboxPolicies.count) per-sandbox PF network policy set(s) in \(FirewallContainmentService.pfAnchorName)",
+            successNote: "Applied per-sandbox PF network policies."
+        )
+    }
+
+    func createContainerNetwork(name: String, internalOnly: Bool, subnet: String?) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.createNetwork(name: name, internalOnly: internalOnly, subnet: subnet)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            statusBanner = err.localizedDescription
+            return err.localizedDescription
+        }
+    }
+
+    func deleteContainerNetwork(name: String) async -> String {
+        isPerformingSandboxAction = true
+        defer { isPerformingSandboxAction = false }
+        let res = await Task.detached(priority: .userInitiated) {
+            AppleContainerService.deleteNetwork(name: name)
+        }.value
+        await refreshSandboxes()
+        switch res {
+        case .success(let msg):
+            statusBanner = msg
+            return msg
+        case .failure(let err):
+            statusBanner = err.localizedDescription
+            return err.localizedDescription
+        }
     }
 
     func clearAgentSandboxTraces(sandboxName: String? = nil) {
@@ -1577,13 +1733,17 @@ final class LimenDesktopStore: ObservableObject {
         struct SandboxAuditExport: Encodable {
             let exportedAt: Date
             let runtime: AppleContainerRuntimeState
+            let networks: [AppleContainerNetwork]
             let sandboxes: [AgentSandboxInstance]
+            let networkPolicies: [SandboxNetworkPolicy]
             let traces: [SandboxTraceEvent]
         }
         let payload = SandboxAuditExport(
             exportedAt: Date(),
             runtime: containerRuntimeState,
+            networks: containerNetworks,
             sandboxes: sandboxes,
+            networkPolicies: Array(sandboxPolicies.values).sorted { $0.sandboxName < $1.sandboxName },
             traces: sandboxTraces
         )
         let encoder = JSONEncoder()
