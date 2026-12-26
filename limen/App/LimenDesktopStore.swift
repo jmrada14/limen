@@ -261,6 +261,7 @@ final class LimenDesktopStore: ObservableObject {
     @Published var isScanningWiFi = false
 
     // Host Security, Persistence & Baseline Drift
+    let hostSecurityAI = HostSecurityAIAssistant()
     @Published var hardeningReport: HostHardeningReport?
     @Published var persistenceItems: [PersistenceItem] = []
     @Published var isAuditingHostSecurity = false

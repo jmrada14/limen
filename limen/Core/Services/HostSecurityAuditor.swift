@@ -1350,4 +1350,87 @@ public enum HostSecurityAuditor {
         return (exitCode, String(decoding: outputData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
     }
     #endif
+
+    // MARK: - Sanitized Persistence Config Trigger & Secret-Redacted Summarizer
+
+    nonisolated public static func summarizePersistenceConfig(atPath path: String, scope: PersistenceScope) -> String {
+        guard FileManager.default.isReadableFile(atPath: path) else { return "" }
+        if path.hasSuffix(".plist"),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let rawPlist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+           let dict = rawPlist as? [String: Any] {
+            var parts: [String] = []
+            if let interval = dict["StartInterval"] as? Int {
+                parts.append("StartInterval=\(interval)s")
+            }
+            if dict["StartCalendarInterval"] != nil {
+                parts.append("StartCalendarInterval=scheduled")
+            }
+            if let watch = dict["WatchPaths"] as? [String], !watch.isEmpty {
+                parts.append("WatchPaths=[\(watch.prefix(3).joined(separator: ", "))]")
+            }
+            if let queue = dict["QueueDirectories"] as? [String], !queue.isEmpty {
+                parts.append("QueueDirectories=[\(queue.prefix(2).joined(separator: ", "))]")
+            }
+            if let mach = dict["MachServices"] as? [String: Any], !mach.isEmpty {
+                parts.append("MachServices=[\(mach.keys.sorted().prefix(3).joined(separator: ", "))]")
+            }
+            if let user = dict["UserName"] as? String {
+                parts.append("UserName=\(user)")
+            }
+            if let wd = dict["WorkingDirectory"] as? String {
+                parts.append("WorkingDirectory=\(wd)")
+            }
+            if let out = dict["StandardOutPath"] as? String {
+                parts.append("StdOut=\(out)")
+            }
+            if let env = dict["EnvironmentVariables"] as? [String: Any], !env.isEmpty {
+                let keys = env.keys.sorted().map { key -> String in
+                    let upper = key.uppercased()
+                    if upper.contains("KEY") || upper.contains("TOKEN") || upper.contains("SECRET") || upper.contains("PASS") || upper.contains("AUTH") {
+                        return "\(key)=<REDACTED>"
+                    }
+                    if upper.hasPrefix("DYLD_") || upper.hasPrefix("LD_") {
+                        return "\(key)=\(String(describing: env[key] ?? "").prefix(60))"
+                    }
+                    return key
+                }
+                parts.append("EnvKeys=[\(keys.prefix(6).joined(separator: ", "))]")
+            }
+            return parts.joined(separator: " | ")
+        }
+
+        guard let handle = FileHandle(forReadingAtPath: path),
+              let data = try? handle.read(upToCount: 8192) else {
+            return ""
+        }
+        try? handle.close()
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+
+        if scope == .sshKeys {
+            let keySummaries = lines.prefix(4).map { line -> String in
+                let toks = line.split(whereSeparator: \.isWhitespace)
+                let kind = toks.first.map(String.init) ?? "key"
+                let comment = toks.count >= 3 ? String(toks.last!) : "(no-comment)"
+                return "\(kind)(\(comment))"
+            }
+            return "\(lines.count) authorized key(s): \(keySummaries.joined(separator: ", "))"
+        }
+
+        let sanitized = lines.prefix(5).map { line -> String in
+            let lower = line.lowercased()
+            if lower.contains("token") || lower.contains("secret") || lower.contains("password") || lower.contains("api_key") || lower.contains("apikey") {
+                if let eq = line.firstIndex(of: "=") {
+                    return String(line[..<eq]) + "=<REDACTED>"
+                }
+                return "<REDACTED SECRET LINE>"
+            }
+            return String(line.prefix(90))
+        }
+        return "\(lines.count) active line(s): " + sanitized.joined(separator: " ; ")
+    }
 }

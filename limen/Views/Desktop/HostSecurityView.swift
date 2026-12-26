@@ -11,16 +11,16 @@ import SwiftUI
 
 struct HostSecurityView: View {
     @ObservedObject var store: LimenDesktopStore
-    @State private var subTab: SubTab = .hardening
+    @ObservedObject private var hostAI: HostSecurityAIAssistant
+    @State private var subTab: HostSecuritySubTab = .hardening
     @State private var scopeFilter: PersistenceScope? = nil
     @State private var riskFilter: PersistenceRiskLevel? = nil
     @State private var searchText: String = ""
     @State private var selectedPersistenceID: String?
 
-    enum SubTab: String, CaseIterable {
-        case hardening = "Hardening"
-        case persistence = "Persistence"
-        case baseline = "Baseline"
+    init(store: LimenDesktopStore) {
+        self.store = store
+        self._hostAI = ObservedObject(wrappedValue: store.hostSecurityAI)
     }
 
     private var filteredPersistence: [PersistenceItem] {
@@ -47,22 +47,68 @@ struct HostSecurityView: View {
             summaryStrip
             Divider()
 
-            Group {
-                switch subTab {
-                case .hardening:
-                    hardeningContent
-                case .persistence:
-                    persistenceContent
-                case .baseline:
-                    baselineContent
+            HSplitView {
+                Group {
+                    switch subTab {
+                    case .hardening:
+                        hardeningContent
+                    case .persistence:
+                        persistenceContent
+                    case .baseline:
+                        baselineContent
+                    }
+                }
+                .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+
+                if hostAI.isDrawerOpen {
+                    HostSecurityAICopilotPane(
+                        assistant: hostAI,
+                        store: store,
+                        activeSubTab: subTab,
+                        selectedPersistence: selectedPersistence,
+                        onSelectSubTab: { targetTab in
+                            subTab = targetTab
+                        },
+                        onSelectPersistence: { targetID in
+                            subTab = .persistence
+                            if !filteredPersistence.contains(where: { $0.id == targetID }) {
+                                scopeFilter = nil
+                                riskFilter = nil
+                                searchText = ""
+                            }
+                            selectedPersistenceID = targetID
+                        },
+                        onApplyPersistenceFilter: { risk, scope, search in
+                            subTab = .persistence
+                            riskFilter = risk
+                            scopeFilter = scope
+                            searchText = search
+                            selectedPersistenceID = filteredPersistence.first?.id
+                        }
+                    )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
+            if let overrideTab = hostAI.showcaseSubTab {
+                subTab = overrideTab
+            }
+            if let overrideSel = hostAI.showcaseSelectedPersistenceID {
+                selectedPersistenceID = overrideSel
+            }
             if store.hardeningReport == nil && !store.isAuditingHostSecurity {
                 Task { await store.refreshHostSecurity() }
+            }
+        }
+        .onChange(of: hostAI.showcaseSubTab) { _, newValue in
+            if let newValue {
+                subTab = newValue
+            }
+        }
+        .onChange(of: hostAI.showcaseSelectedPersistenceID) { _, newValue in
+            if let newValue {
+                selectedPersistenceID = newValue
             }
         }
     }
@@ -70,7 +116,7 @@ struct HostSecurityView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             Picker("", selection: $subTab) {
-                ForEach(SubTab.allCases, id: \.self) { tab in
+                ForEach(HostSecuritySubTab.allCases, id: \.self) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
@@ -109,9 +155,22 @@ struct HostSecurityView: View {
                     Label("Audit Now", systemImage: "arrow.clockwise")
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(store.isAuditingHostSecurity)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    hostAI.isDrawerOpen.toggle()
+                }
+            } label: {
+                Label("Ask AI", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(hostAI.isDrawerOpen ? .purple : .accentColor)
+            .controlSize(.small)
+            .fixedSize()
+            .help("Toggle on-device Host Security AI Copilot sidebar")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -174,6 +233,20 @@ struct HostSecurityView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                if check.status != .pass {
+                                    Button {
+                                        hostAI.ask(
+                                            question: "Explain the '\(check.title)' hardening finding (\(check.summary)) and walk me through safe macOS remediation options.",
+                                            store: store,
+                                            activeSubTab: subTab,
+                                            selectedPersistence: selectedPersistence
+                                        )
+                                    } label: {
+                                        Label("Ask AI", systemImage: "sparkles")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                             }
                             Text(check.title)
                                 .font(.headline)
@@ -292,9 +365,27 @@ struct HostSecurityView: View {
                             }
                             .width(min: 80, ideal: 92, max: 110)
                         }
+                        .contextMenu(forSelectionType: String.self) { ids in
+                            if let id = ids.first,
+                               let item = store.persistenceItems.first(where: { $0.id == id }) {
+                                Button {
+                                    selectedPersistenceID = item.id
+                                    explainPersistenceEntry(item)
+                                } label: {
+                                    Label("Explain with Host AI", systemImage: "sparkles")
+                                }
+
+                                Button {
+                                    let expanded = (item.plistPath as NSString).expandingTildeInPath
+                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
+                                } label: {
+                                    Label("Reveal Plist in Finder", systemImage: "folder")
+                                }
+                            }
+                        }
                     }
                 }
-                .frame(minWidth: 460)
+                .frame(minWidth: hostAI.isDrawerOpen ? 380 : 460)
 
                 Group {
                     if let item = selectedPersistence {
@@ -307,7 +398,7 @@ struct HostSecurityView: View {
                         )
                     }
                 }
-                .frame(minWidth: 300, maxWidth: 420)
+                .frame(minWidth: hostAI.isDrawerOpen ? 265 : 300, idealWidth: 320, maxWidth: 420)
             }
         }
     }
@@ -320,6 +411,15 @@ struct HostSecurityView: View {
                     StatusPill(text: item.riskLevel.rawValue.uppercased(), color: riskColor(item.riskLevel))
                     StatusPill(text: item.trustInfo.status.rawValue, color: item.trustInfo.status.swiftUIColor)
                     Spacer()
+                    Button {
+                        explainPersistenceEntry(item)
+                    } label: {
+                        Label("Explain Entry", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .controlSize(.mini)
+                    .help("Ask on-device Host AI to explain this persistence item, code signature, and runtime status")
                 }
 
                 Text(item.label)
@@ -396,16 +496,18 @@ struct HostSecurityView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.plistPath)])
+                        let expanded = (item.plistPath as NSString).expandingTildeInPath
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
                     } label: {
-                        Label("Reveal Plist in Finder", systemImage: "folder")
+                        Label("Reveal Plist", systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
                     if let exec = item.executablePath, item.executableExists {
                         Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exec)])
+                            let expanded = (exec as NSString).expandingTildeInPath
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
                         } label: {
                             Label("Reveal Binary", systemImage: "doc.viewfinder")
                         }
@@ -472,8 +574,25 @@ struct HostSecurityView: View {
                         .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
                 )
 
-                Text("Drift & Untrusted Socket Alerts (\(store.baselineDrifts.count))")
-                    .font(.headline)
+                HStack {
+                    Text("Drift & Untrusted Socket Alerts (\(store.baselineDrifts.count))")
+                        .font(.headline)
+                    Spacer()
+                    if !store.baselineDrifts.isEmpty {
+                        Button {
+                            hostAI.ask(
+                                question: "Explain my Baseline Drift and real-time FIM alerts and recommend which entries to investigate or approve.",
+                                store: store,
+                                activeSubTab: subTab,
+                                selectedPersistence: selectedPersistence
+                            )
+                        } label: {
+                            Label("Explain Drift", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
 
                 if store.baselineDrifts.isEmpty {
                     ContentUnavailableView(
@@ -556,5 +675,14 @@ struct HostSecurityView: View {
         case .sudoersAndHosts: return "Sudo/Hosts"
         case .systemExtension: return "Sys Ext"
         }
+    }
+
+    private func explainPersistenceEntry(_ item: PersistenceItem) {
+        hostAI.ask(
+            question: "Inspect and explain persistence entry '\(item.label)' in detail: what it does, its code signature and Team ID, auto-run triggers, whether it is currently running, and whether it is safe.",
+            store: store,
+            activeSubTab: subTab,
+            selectedPersistence: item
+        )
     }
 }

@@ -30,13 +30,13 @@ Enforce isolated kernel firewall rules inside `com.apple/limen.defense` (`/etc/p
 
 ![Limen On-Device AI Assistant](docs/screenshots/ai-assistant.png)
 
-### Attack Surface (`⌘4`), Live Network Sockets (`⌘3`) & Host Hardening (`⌘8`)
+### Attack Surface (`⌘4`), Live Network Sockets (`⌘3`) & Host Persistence + Docked Host AI (`⌘8`)
 
 | Ports & Process Ancestry (`⌘4`) | Live Connections & Beaconing (`⌘3`) |
 | :---: | :---: |
 | ![Ports and Processes](docs/screenshots/ports-and-processes.png) | ![Live Network Security](docs/screenshots/network-security.png) |
 
-![macOS Host Hardening and Persistence Auditor](docs/screenshots/host-security.png)
+![macOS Host Hardening, Persistence Auditor, and Docked Host AI Copilot](docs/screenshots/host-security.png)
 
 ### macOS Menu Bar Security & Sandbox Command HUD
 Instant access to your defensive posture score, `CAM` / `MIC` / `VPN` privacy indicators, live RX/TX throughput, 1-click PF Emergency Lockdown (with inline `sudo` authentication), and running Agent Sandbox Quarantine / Start / Stop controls.
@@ -73,7 +73,7 @@ A responsive SwiftUI desktop app paired with a live menu bar security & sandbox 
 | `⌘5` | **Wi-Fi Security** | Non-blocking CoreWLAN link telemetry (RSSI, noise, SNR, MCS, channel width), nearby AP scan, and RF channel congestion analysis. |
 | `⌘6` | **Packet Analyzer** | Wireshark-class 3-pane inspector with synchronized `ByteSpan` hex/ASCII highlighting, docked **On-Device Packet AI Copilot** (`Ask AI`, `Explain #N`, `Explain Stream #S` + 6 packet tools & 1-click filter/frame/stream/PF chips), live `libpcap` or in-app `sudo` capture (10k-packet continuous ring buffer, **Tail** mode, per-packet **Process** column, optional session `/dev/bpf*` direct mode), Expert Info, Stream Reassembly, and `vDSP` statistics. |
 | `⌘7` | **AI Assistant** | 100% on-device **Apple Foundation Models** (`FoundationModels`) assistant with **9 live read-only tools**, tool-call pills, and human-confirmed host + sandbox containment playbooks — zero telemetry leaves your Mac. |
-| `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), and Known-Good Baseline drift detection with opt-in macOS notifications. |
+| `⌘8` | **Host Security** | Hardening posture (SIP, FileVault, Gatekeeper, Firewall, Stealth Mode, SSH, VNC, XProtect), extended persistence auditor (LaunchAgents/Daemons, shell profiles, SSH keys, `/etc/hosts`, cron, sudoers), docked **On-Device Host AI Copilot** (`Ask AI`, `Explain Entry`, `Explain Drift` + 6 persistence/NEON/hardening/runtime-correlation tools), and Known-Good Baseline drift detection with opt-in macOS notifications. |
 | `⌘9` | **Active Defense** | PF anchor containment (`com.apple/limen.defense`), **Emergency Lockdown**, suspended PIDs, live NIDS & offline Threat Intel hits, custom IOC manager, ARM64 NEON binary scanner, real-time `kqueue` FIM, Mic/Camera privacy cards, correlated incident timeline, Unified Log viewer, and **Forensic Bundle** JSON export. |
 | `⌘0` | **Agent Sandboxes** | Native **Apple Container** (`apple/container`) VM workbench with security presets, **Saved Profiles & `limen-sandbox.json` Project Specs**, **`--ttl` Auto-Expiring Leases**, multi-port/socket publishing, `vmnet` & **OCI Image Manager**, **Glass-Box Live Traffic Capture & 1-Click Rule Learning**, **Zero-Mount Task Runner & NEON-Gated `cp` Staging**, **Container Diff & Live Tailing Logs**, and per-sandbox **PF Firewall Rules**. |
 
@@ -174,7 +174,7 @@ xcodebuild -project limen.xcodeproj -scheme limen -configuration Release -destin
 
 ### Tests & Benchmarks
 ```bash
-# Run full suite (84 unit & integration tests)
+# Run full suite (85 unit & integration tests)
 swift test
 
 # Run Apple Silicon benchmarks (must run in Release mode)
@@ -367,6 +367,7 @@ limen/
 │   │   ├── LimenDesktopStore.swift             # LimenDesktopStore + isolated PacketAnalyzerStore
 │   │   ├── PacketAnalyzerStore+Capture.swift   # Live capture, /dev/bpf* session helper & 10k ring buffer
 │   │   ├── LimenAIAssistant.swift              # Apple FM session + 9 live tools + host/sandbox playbooks
+│   │   ├── HostSecurityAIAssistant.swift       # Docked Host Security AI Copilot + 6 persistence/NEON tools
 │   │   ├── PacketAIAssistant.swift             # Docked Packet Analyzer AI Copilot + 6 Wireshark tools
 │   │   └── ScreenshotShowcaseExporter.swift    # Automated Retina (@2x) documentation screenshot exporter
 │   ├── Views/
@@ -383,7 +384,7 @@ limen/
 │   │   ├── Formatting/                         # ANSI, compact/pretty JSON, sparklines, tables
 │   │   └── TUI/                                # Interactive kp, pk, nm & 3-pane pkt inspector
 │   └── LimenCLI/Main.swift
-└── Tests/LimenTests/                           # 84 tests (Agent Sandboxes, Active Defense, CLI,
+└── Tests/LimenTests/                           # 85 tests (Agent Sandboxes, Active Defense, CLI,
                                                 # Wireshark, Security, Concurrency, Wi-Fi, Benchmarks)
 ```
 

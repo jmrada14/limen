@@ -296,4 +296,44 @@ final class SecurityImprovementsTests: XCTestCase {
         XCTAssertTrue(drifts.contains(where: { $0.kind == .newLANPort && $0.relatedPort == 9090 }))
         XCTAssertTrue(drifts.contains(where: { $0.kind == .newOrModifiedPersistence && $0.title.contains("com.example.agent") }))
     }
+
+    func testSummarizePersistenceConfigRedactsSecretsAndExtractsTriggers() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("limen-persist-summary-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let plistURL = dir.appendingPathComponent("com.test.agent.plist")
+        let plistDict: [String: Any] = [
+            "Label": "com.test.agent",
+            "StartInterval": 300,
+            "WatchPaths": ["/tmp/drop"],
+            "EnvironmentVariables": [
+                "API_TOKEN": "super-secret-value-123",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "LOG_LEVEL": "info",
+            ],
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+        try plistData.write(to: plistURL)
+
+        let plistSummary = HostSecurityAuditor.summarizePersistenceConfig(atPath: plistURL.path, scope: .userAgent)
+        XCTAssertTrue(plistSummary.contains("StartInterval=300s"))
+        XCTAssertTrue(plistSummary.contains("WatchPaths=[/tmp/drop]"))
+        XCTAssertTrue(plistSummary.contains("API_TOKEN=<REDACTED>"))
+        XCTAssertFalse(plistSummary.contains("super-secret-value-123"))
+        XCTAssertTrue(plistSummary.contains("DYLD_INSERT_LIBRARIES=/tmp/evil.dylib"))
+
+        let zshURL = dir.appendingPathComponent(".zshrc")
+        try Data("# comment\nexport PATH=\"$HOME/.local/bin:$PATH\"\nexport OPENAI_API_KEY=sk-live-999999\n".utf8).write(to: zshURL)
+        let shellSummary = HostSecurityAuditor.summarizePersistenceConfig(atPath: zshURL.path, scope: .shellProfile)
+        XCTAssertTrue(shellSummary.contains("export OPENAI_API_KEY=<REDACTED>"))
+        XCTAssertFalse(shellSummary.contains("sk-live-999999"))
+
+        let sshURL = dir.appendingPathComponent("authorized_keys")
+        try Data("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyMaterialForUnitTest laptop@mac\n".utf8).write(to: sshURL)
+        let sshSummary = HostSecurityAuditor.summarizePersistenceConfig(atPath: sshURL.path, scope: .sshKeys)
+        XCTAssertTrue(sshSummary.contains("1 authorized key(s): ssh-ed25519(laptop@mac)"))
+        XCTAssertFalse(sshSummary.contains("AAAAC3NzaC1lZDI1NTE5"))
+    }
 }

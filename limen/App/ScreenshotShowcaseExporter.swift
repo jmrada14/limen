@@ -397,6 +397,65 @@ enum ScreenshotShowcaseExporter {
                 riskLevel: .trusted,
                 riskReasons: []
             ),
+            PersistenceItem(
+                id: "persist-shell-1",
+                label: "zshrc (~/.zshrc)",
+                scope: .shellProfile,
+                plistPath: "~/.zshrc",
+                executablePath: "/bin/zsh",
+                programArguments: ["export PATH=\"$HOME/.local/bin:$PATH\""],
+                runAtLoad: true,
+                keepAlive: false,
+                executableExists: true,
+                trustInfo: BinaryTrustInfo(status: .appleSigned, signingIdentifier: "com.apple.zsh", teamIdentifier: "APPLE", isHardenedRuntime: true, summary: "Apple Signed Platform Binary"),
+                sha256: "7c31b2089e41d5fa0291bc47823a9e60f4123c89de76543210fedcba98765432",
+                riskLevel: .trusted,
+                riskReasons: []
+            ),
+        ]
+
+        // Open the embedded Host Security AI Copilot drawer in Host Security (⌘8) on Persistence!
+        store.hostSecurityAI.availability = .available
+        store.hostSecurityAI.isDrawerOpen = true
+        store.hostSecurityAI.showcaseSubTab = .persistence
+        store.hostSecurityAI.showcaseSelectedPersistenceID = "persist-review-1"
+        store.hostSecurityAI.messages = [
+            HostSecurityAIMessage(
+                role: .user,
+                content: "Explain com.dev.local-metrics-agent — why is it marked Review and is it safe?"
+            ),
+            HostSecurityAIMessage(
+                role: .assistant,
+                content: """
+                • **What It Does:** User LaunchAgent (`~/Library/LaunchAgents/com.dev.local-metrics-agent.plist`) launching `/usr/local/bin/metrics-agent --daemon` at login with **`RunAtLoad` + `KeepAlive`**.
+                • **Why Marked `REVIEW`:** Binary is **Ad-Hoc signed** (`TeamID=none`, Hardened Runtime off) rather than notarized with an Apple Developer ID — typical for locally compiled Go/Rust/Swift CLI daemons.
+                • **NEON & Runtime Check:** **0/100 IOC hits** (no `DYLD_` injection or shell strings, clean SHA-256 `8f4e2b91c7d0…`), and **0 external network sockets**. Safe if you installed `metrics-agent` yourself; unload with `launchctl bootout gui/$UID` if unexpected.
+                """,
+                usedTools: ["inspect_persistence_entry", "scan_persistence_binary", "correlate_persistence_runtime"],
+                actions: [
+                    HostSecurityAIAction(
+                        id: "show-host-scan",
+                        label: "NEON Scan: local-metrics-agent",
+                        detail: "Run ARM64 NEON signature & entitlement scan on /usr/local/bin/metrics-agent",
+                        icon: "doc.viewfinder",
+                        kind: .scanBinary(path: "/usr/local/bin/metrics-agent", label: "local-metrics-agent", pid: nil)
+                    ),
+                    HostSecurityAIAction(
+                        id: "show-host-filter",
+                        label: "Filter: Review (1)",
+                        detail: "Filter Persistence table to entries marked Review",
+                        icon: "magnifyingglass",
+                        kind: .filterPersistence(risk: .review, scope: nil, search: "")
+                    ),
+                    HostSecurityAIAction(
+                        id: "show-host-hardening",
+                        label: "View Hardening",
+                        detail: "Switch to Host Hardening posture checks",
+                        icon: "checkmark.shield",
+                        kind: .openSubTab(.hardening)
+                    ),
+                ]
+            ),
         ]
 
         // 7. Native Apple Container Agent Sandboxes (`⌘0`) + PF Tables + Glass-Box Traffic + NEON Stage-Out Gate
